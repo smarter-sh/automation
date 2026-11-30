@@ -6,8 +6,11 @@
 # ci.yml or checks.yml, the first one found) of every smarter-sh repository
 # that isn't archived, on its default branch, waits for every run, reads each
 # run's job logs to count the tests run and passed, and posts the results to
-# Slack: one row per repository (tests run, passed, a check mark or a red X),
-# a total, and links to the suites that failed. Every job of a run counts, so a
+# Slack: one row per repository (tests run, passed, Codecov coverage, a check
+# mark or a red X), a total, and links to the suites that failed. Coverage is
+# read from Codecov's public API, which needs no token for public repositories,
+# for the newest commit of the tested branch that has a report; a repository
+# without one shows "-", and the total weighs every measured line alike. Every job of a run counts, so a
 # suite run on five Python versions counts five times; a log without a test
 # count (go test without -v, checks only) shows "-" in the table, and one whose
 # logs GitHub wouldn't serve, after 3 tries, shows "?". A run that skipped its
@@ -24,7 +27,8 @@
 # smarter's own suite, the longest, takes about 20 minutes, and runs live,
 # billable LLM requests, which is expected.
 #
-# The logic is in scripts/repository_tests.py, whose tests are in
+# The logic is in scripts/repository_tests.py and scripts/codecov_coverage.py,
+# whose tests are in
 # scripts/tests. The runs themselves are in each repository's Actions tab;
 # this run only starts and watches them.
 #

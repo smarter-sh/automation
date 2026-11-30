@@ -17,11 +17,13 @@ Usage::
   one found; see :data:`WORKFLOW_FILES`), starts it
   with a ``workflow_dispatch`` event on the repository's default branch (or ``--ref``), then polls
   every run until it completes, or until ``--timeout-minutes``. Then it reads every job log of each
-  completed run, and counts the tests that ran and passed (see ``suite_counts.py``). It writes one
-  :class:`Result` per repository, as a JSON list. A dry run lists the workflows it would start, and
-  starts none.
+  completed run, and counts the tests that ran and passed (see ``suite_counts.py``). Last, it reads
+  each tested branch's coverage from Codecov's public API (see ``codecov_coverage.py``). It writes
+  one :class:`Result` per repository, as a JSON list. A dry run lists the workflows it would start,
+  and starts none.
 - ``report`` appends one Markdown table to the run's page, and prints one Slack message: one row
-  per repository, with its tests run and passed, a check mark or a red X, and a total; then the
+  per repository, with its tests run and passed, its coverage, a check mark or a red X, and a
+  total; then the
   suites that failed, with links. It exits with 1 when a suite failed, timed out or couldn't be
   started.
 
@@ -51,6 +53,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
+from codecov_coverage import branch_coverage
 from github_cli import ORGANIZATION, api_pages, error_line, http_status, repositories, run, run_json
 from result_files import load_results, save_results
 from suite_counts import Counts, count_log
@@ -127,6 +130,12 @@ CLOCK_MARGIN = timedelta(minutes=1)
 FAILED = ("failure", "cancelled", "timed_out", "startup_failure", "waiting")
 """The statuses that fail this job's run."""
 
+COVERAGE_NOTE = (
+    "Coverage: Codecov's, of the newest commit of the branch that has a report; the total is of every line"
+    f" measured, so the largest code bases weigh the most. {NO_COUNT}: Codecov has no report for the repository."
+)
+"""The summary's note on the Coverage column."""
+
 
 @dataclass
 class Result:
@@ -161,6 +170,12 @@ class Result:
     count_error: str = ""
     #: The page of the earlier run whose logs gave the skipped jobs' counts, or empty.
     counts_from: str = ""
+    #: The branch's test coverage on Codecov, a percentage, or None when Codecov has no report.
+    coverage: float | None = None
+    #: The lines Codecov's report measures, for the total's coverage, or None.
+    coverage_lines: int | None = None
+    #: The lines the tests ran, for the total's coverage, or None.
+    coverage_hits: int | None = None
 
     @property
     def failed(self) -> bool:
@@ -659,6 +674,26 @@ def _is_server_error(error: subprocess.CalledProcessError) -> bool:
     return status.startswith("5")
 
 
+def coverage_all(results: list[Result]) -> None:
+    """
+    Read every tested repository's coverage from Codecov.
+
+    Read after the runs complete, so that a run that uploaded a report has had the time to.
+
+    :param results: The results. Those with a test workflow get their :attr:`Result.coverage`,
+        :attr:`Result.coverage_lines` and :attr:`Result.coverage_hits`, or keep None when Codecov
+        has no report for the branch.
+    """
+    for result in tested(results):
+        coverage = branch_coverage(result.repository, result.ref)
+        if coverage is None:
+            continue
+        result.coverage = coverage.percent
+        result.coverage_lines = coverage.lines
+        result.coverage_hits = coverage.hits
+        print(f"{result.repository}: {coverage.percent}% coverage on Codecov")
+
+
 def summary_markdown(results: list[Result], run_url: str) -> str:
     """
     Write the run's job summary.
@@ -675,24 +710,32 @@ def summary_markdown(results: list[Result], run_url: str) -> str:
     lines = [
         f"## Repository tests: {len(passed)} of {len(suites)} suites passed",
         "",
-        "| Repository | Tests run | Passed | Result | Run |",
-        "| --- | ---: | ---: | --- | --- |",
+        "| Repository | Tests run | Passed | Coverage | Result | Run |",
+        "| --- | ---: | ---: | ---: | --- | --- |",
     ]
     for result in suites:
         text, emoji = _status_words(result.status)
         reason = f" ({result.reason})" if result.reason else ""
         run_link = f"[run]({result.url})" if result.url else ""
         tests_run, tests_passed = _count_cells(result)
-        lines.append(f"| {result.repository} | {tests_run} | {tests_passed} | {emoji} {text}{reason} | {run_link} |")
+        coverage = _coverage_text(result.coverage)
+        lines.append(
+            f"| {result.repository} | {tests_run} | {tests_passed} | {coverage} | {emoji} {text}{reason} | {run_link} |"
+        )
     if suites:
         total_run, total_passed = count_totals(suites)
+        total_coverage = _coverage_text(coverage_total(suites))
         total_emoji = _total_emoji(suites)
         total_result = f"{total_emoji} {len(passed)} of {len(suites)} suites passed"
-        lines.append(f"| **Total** | **{total_run:,}** | **{total_passed:,}** | {total_result} | |")
+        lines.append(
+            f"| **Total** | **{total_run:,}** | **{total_passed:,}** | **{total_coverage}** | {total_result} | |"
+        )
     else:
-        lines.append("| (no repository has a test workflow) | | | | |")
+        lines.append("| (no repository has a test workflow) | | | | | |")
     if _has_missing_count(suites):
         lines += ["", f"{NO_COUNT}: the run's logs have no test count (`go test` without `-v`, or checks only)."]
+    if suites:
+        lines += ["", COVERAGE_NOTE]
     unread = _unread_counts(suites)
     if unread:
         lines += ["", f"{UNREAD_COUNT}: GitHub wouldn't serve the run's logs, so its tests weren't counted: {unread}"]
@@ -742,6 +785,8 @@ def slack_message(results: list[Result], run_url: str) -> str:
     lines += _slack_failures(results)
     if _has_missing_count(results):
         lines.append(f"_{NO_COUNT}: the run's logs have no test count_")
+    if _has_missing_coverage(results):
+        lines.append(f"_Coverage {NO_COUNT}: Codecov has no report for the repository_")
     unread = _unread_counts(results)
     if unread:
         lines.append(f"_{UNREAD_COUNT}: GitHub wouldn't serve the run's logs: {unread}_")
@@ -765,42 +810,50 @@ def _slack_table(results: list[Result]) -> list[str]:
     for result in results:
         name = _short_name(result.repository)
         tests_run, tests_passed = _count_cells(result)
+        coverage = _coverage_text(result.coverage)
         _, emoji = _status_words(result.status)
         symbol = STATUS_SYMBOL.get(emoji, "❔")
-        rows.append((name, tests_run, tests_passed, symbol))
+        rows.append((name, tests_run, tests_passed, coverage, symbol))
     total_run, total_passed = count_totals(results)
+    total_coverage = _coverage_text(coverage_total(results))
     total_emoji = _total_emoji(results)
     total_symbol = STATUS_SYMBOL[total_emoji]
-    total_row = ("Total", f"{total_run:,}", f"{total_passed:,}", total_symbol)
-    header = ("Repository", "Tests run", "Passed", "")
+    total_row = ("Total", f"{total_run:,}", f"{total_passed:,}", total_coverage, total_symbol)
+    header = ("Repository", "Tests run", "Passed", "Coverage", "")
 
     all_rows = [header] + rows + [total_row]
-    name_width = max(len(row[0]) for row in all_rows)
-    run_width = max(len(row[1]) for row in all_rows)
-    passed_width = max(len(row[2]) for row in all_rows)
-    rule = "-" * (name_width + run_width + passed_width + 4)
+    # every column but the emoji's, which goes last unpadded.
+    widths = []
+    for column in range(len(header) - 1):
+        column_width = max(len(row[column]) for row in all_rows)
+        widths.append(column_width)
+    rule = "-" * (sum(widths) + 2 * (len(widths) - 1))
 
     lines = ["```"]
     for row in [header] + rows:
-        lines.append(_table_line(row, name_width, run_width, passed_width))
+        lines.append(_table_line(row, widths))
     lines.append(rule)
-    lines.append(_table_line(total_row, name_width, run_width, passed_width))
+    lines.append(_table_line(total_row, widths))
     lines.append("```")
     return lines
 
 
-def _table_line(row: tuple[str, str, str, str], name_width: int, run_width: int, passed_width: int) -> str:
+def _table_line(row: tuple[str, ...], widths: list[int]) -> str:
     """
-    Write one row of the Slack table, the name left-aligned and the numbers right-aligned.
+    Write one row of the Slack table, the name left-aligned, the numbers right-aligned, and the emoji last.
 
-    :param row: ``(name, tests run, passed, emoji)``.
-    :param name_width: The name column's width.
-    :param run_width: The tests run column's width.
-    :param passed_width: The passed column's width.
+    :param row: ``(name, tests run, passed, coverage, emoji)``.
+    :param widths: The width of each column but the emoji's.
     :returns: The line, without trailing spaces.
     """
-    name, tests_run, tests_passed, symbol = row
-    line = f"{name:<{name_width}}  {tests_run:>{run_width}}  {tests_passed:>{passed_width}}  {symbol}"
+    name = row[0]
+    cells = [f"{name:<{widths[0]}}"]
+    for column in range(1, len(widths)):
+        cell = row[column]
+        cells.append(f"{cell:>{widths[column]}}")
+    symbol = row[-1]
+    cells.append(symbol)
+    line = "  ".join(cells)
     return line.rstrip()
 
 
@@ -847,6 +900,55 @@ def count_totals(results: list[Result]) -> tuple[int, int]:
         if result.tests_passed is not None:
             total_passed += result.tests_passed
     return total_run, total_passed
+
+
+def coverage_total(results: list[Result]) -> float | None:
+    """
+    Work out the coverage of every line that Codecov measures, across the repositories.
+
+    Each repository weighs as many lines as its report measures, as one large code base would.
+    The percentage is cut, not rounded, to two decimals, as Codecov's are, so that it never shows
+    100.00 for a total that isn't.
+
+    :param results: The results.
+    :returns: The percentage, or None when no repository has a Codecov report.
+    """
+    total_lines = 0
+    total_hits = 0
+    for result in results:
+        if not result.coverage_lines:
+            continue
+        total_lines += result.coverage_lines
+        total_hits += result.coverage_hits or 0
+    if total_lines == 0:
+        return None
+    hundredths = (total_hits * 10000) // total_lines
+    return hundredths / 100
+
+
+def _coverage_text(percent: float | None) -> str:
+    """
+    Write a coverage for a report's table, e.g. ``97.53%``.
+
+    :param percent: The percentage, or None when there is none.
+    :returns: The percentage with two decimals, as Codecov shows it, or :data:`NO_COUNT`.
+    """
+    if percent is None:
+        return NO_COUNT
+    return f"{percent:.2f}%"
+
+
+def _has_missing_coverage(results: list[Result]) -> bool:
+    """
+    Tell whether a repository's row shows :data:`NO_COUNT` for its coverage.
+
+    :param results: The results of the repositories that have a test workflow.
+    :returns: Whether any of them has no Codecov report.
+    """
+    for result in results:
+        if result.coverage is None:
+            return True
+    return False
 
 
 def _total_emoji(results: list[Result]) -> str:
@@ -1070,6 +1172,8 @@ def _run(args: argparse.Namespace) -> int:
     # saved first, so that the report has the conclusions even if counting is cut short.
     save(results, args.output)
     count_all(results)
+    save(results, args.output)
+    coverage_all(results)
     save(results, args.output)
     return 0
 
