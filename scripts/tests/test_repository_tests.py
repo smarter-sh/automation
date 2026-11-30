@@ -15,6 +15,10 @@ from pathlib import Path
 from unittest import mock
 
 import repository_tests as tests
+from codecov_coverage import Coverage
+
+COVERAGE = Coverage(percent=97.53, lines=1000, hits=975)
+"""A Codecov answer, for the tests that read coverage."""
 
 RUN_URL = "https://github.com/smarter-sh/automation/actions/runs/1"
 
@@ -398,6 +402,51 @@ class TestEarlierRun(unittest.TestCase):
         self.assertIn("counted from the run that ran them: a ([run](u))", tests.summary_markdown(results, RUN_URL))
 
 
+class TestCoverage(unittest.TestCase):
+    """Reading each repository's coverage from Codecov, and adding it up."""
+
+    def test_reads_tested_repositories_only(self):
+        results = [
+            tests.Result("smarter-sh/a", "t", "alpha", status="success"),
+            tests.Result("smarter-sh/b", "t", "main", status="failure"),
+            tests.Result("smarter-sh/c", "", "main", status=tests.NO_WORKFLOW),
+        ]
+
+        def fake_coverage(repository, branch):
+            if repository == "smarter-sh/a":
+                return COVERAGE
+            return None
+
+        with (
+            mock.patch.object(tests, "branch_coverage", side_effect=fake_coverage) as branch_coverage,
+            redirect_stdout(io.StringIO()),
+        ):
+            tests.coverage_all(results)
+        called = [call.args for call in branch_coverage.call_args_list]
+        self.assertEqual(called, [("smarter-sh/a", "alpha"), ("smarter-sh/b", "main")])
+        self.assertEqual(results[0].coverage, 97.53)
+        self.assertEqual(results[0].coverage_lines, 1000)
+        self.assertEqual(results[0].coverage_hits, 975)
+        self.assertIsNone(results[1].coverage)
+
+    def test_total_weighs_lines(self):
+        results = [
+            tests.Result("smarter-sh/a", "t", "main", coverage=50.0, coverage_lines=100, coverage_hits=50),
+            tests.Result("smarter-sh/b", "t", "main", coverage=100.0, coverage_lines=300, coverage_hits=300),
+            tests.Result("smarter-sh/c", "t", "main"),
+        ]
+        self.assertEqual(tests.coverage_total(results), 87.5)
+
+    def test_total_never_rounds_up_to_100(self):
+        results = [
+            tests.Result("smarter-sh/a", "t", "main", coverage=99.99, coverage_lines=100000, coverage_hits=99999)
+        ]
+        self.assertEqual(tests.coverage_total(results), 99.99)
+
+    def test_no_total(self):
+        self.assertIsNone(tests.coverage_total([tests.Result("smarter-sh/a", "t", "main")]))
+
+
 class TestReport(unittest.TestCase):
     """The summary and the Slack message, and the exit code."""
 
@@ -418,28 +467,54 @@ class TestReport(unittest.TestCase):
         self.assertNotIn("smarter-sh/c:", message)
         summary = tests.summary_markdown(results, RUN_URL)
         self.assertIn("1 of 3 suites passed", summary)
-        self.assertIn("| smarter-sh/a | - | - | :x: failed |", summary)
+        self.assertIn("| smarter-sh/a | - | - | - | :x: failed |", summary)
 
     def test_counts_table(self):
         results = [
-            tests.Result("smarter-sh/a", "t", "main", url="u", status="success", tests_run=7339, tests_passed=7339),
-            tests.Result("smarter-sh/bb", "t", "main", url="u", status="failure", tests_run=266, tests_passed=264),
+            tests.Result(
+                "smarter-sh/a",
+                "t",
+                "main",
+                url="u",
+                status="success",
+                tests_run=7339,
+                tests_passed=7339,
+                coverage=97.53,
+                coverage_lines=1000,
+                coverage_hits=975,
+            ),
+            tests.Result(
+                "smarter-sh/bb",
+                "t",
+                "main",
+                url="u",
+                status="failure",
+                tests_run=266,
+                tests_passed=264,
+                coverage=100.0,
+                coverage_lines=500,
+                coverage_hits=500,
+            ),
             tests.Result("smarter-sh/c", "t", "main", url="u", status="success"),
         ]
         message = tests.slack_message(results, RUN_URL)
         lines = message.splitlines()
         self.assertEqual(lines[0], ":x: *Repository tests: 2 of 3 test suites passed*")
         self.assertEqual(lines[1], "```")
-        self.assertEqual(lines[2], "Repository  Tests run  Passed")
-        self.assertEqual(lines[3], "a               7,339   7,339  ✅")
-        self.assertEqual(lines[4], "bb                266     264  ❌")
-        self.assertEqual(lines[5], "c                   -       -  ✅")
-        self.assertEqual(lines[7], "Total           7,605   7,603  ❌")
+        self.assertEqual(lines[2], "Repository  Tests run  Passed  Coverage")
+        self.assertEqual(lines[3], "a               7,339   7,339    97.53%  ✅")
+        self.assertEqual(lines[4], "bb                266     264   100.00%  ❌")
+        self.assertEqual(lines[5], "c                   -       -         -  ✅")
+        self.assertEqual(lines[6], "-" * 39)
+        self.assertEqual(lines[7], "Total           7,605   7,603    98.33%  ❌")
         self.assertEqual(lines[8], "```")
         self.assertIn("no test count", message)
         summary = tests.summary_markdown(results, RUN_URL)
-        self.assertIn("| smarter-sh/a | 7,339 | 7,339 | :white_check_mark: passed |", summary)
-        self.assertIn("| **Total** | **7,605** | **7,603** | :x: 2 of 3 suites passed | |", summary)
+        self.assertIn("Codecov has no report", message)
+        self.assertIn("| smarter-sh/a | 7,339 | 7,339 | 97.53% | :white_check_mark: passed |", summary)
+        self.assertIn("| smarter-sh/c | - | - | - | :white_check_mark: passed |", summary)
+        self.assertIn("| **Total** | **7,605** | **7,603** | **98.33%** | :x: 2 of 3 suites passed | |", summary)
+        self.assertIn("Codecov has no report", summary)
         self.assertIn("no test count", summary)
 
     def test_unread_count(self):
@@ -448,7 +523,7 @@ class TestReport(unittest.TestCase):
             tests.Result("smarter-sh/b", "t", "main", url="u", status="success", tests_run=5, tests_passed=5),
         ]
         message = tests.slack_message(results, RUN_URL)
-        self.assertIn("\na                   ?       ?  ✅\n", message)
+        self.assertIn("\na                   ?       ?         -  ✅\n", message)
         self.assertIn("GitHub wouldn't serve the run's logs: a (HTTP 503)", message)
         self.assertNotIn("no test count", message)
         summary = tests.summary_markdown(results, RUN_URL)
@@ -456,11 +531,24 @@ class TestReport(unittest.TestCase):
         self.assertIn("a (HTTP 503)", summary)
 
     def test_counts_table_all_passed(self):
-        results = [tests.Result("smarter-sh/a", "t", "main", status="success", tests_run=5, tests_passed=5)]
+        results = [
+            tests.Result(
+                "smarter-sh/a",
+                "t",
+                "main",
+                status="success",
+                tests_run=5,
+                tests_passed=5,
+                coverage=99.95,
+                coverage_lines=4898,
+                coverage_hits=4896,
+            )
+        ]
         message = tests.slack_message(results, RUN_URL)
         self.assertTrue(message.startswith(":white_check_mark: *Repository tests: all 1 test suites passed*"))
-        self.assertIn("Total               5       5  ✅", message)
+        self.assertIn("Total               5       5    99.95%  ✅", message)
         self.assertNotIn("no test count", message)
+        self.assertNotIn("Codecov has no report", message)
 
     def test_dry_run(self):
         results = [
@@ -501,8 +589,12 @@ class TestReport(unittest.TestCase):
             with (
                 mock.patch.object(tests, "start_all", return_value=passed),
                 mock.patch.object(tests, "wait_all"),
+                mock.patch.object(tests, "branch_coverage", return_value=COVERAGE) as branch_coverage,
+                redirect_stdout(io.StringIO()),
             ):
                 self.assertEqual(tests.main(["run", "--output", path]), 0)
+            branch_coverage.assert_called_once_with("smarter-sh/a", "main")
+            self.assertEqual(tests.load(path)[0].coverage, 97.53)
             with redirect_stdout(io.StringIO()):
                 self.assertEqual(tests.main(["report", "--results", path, "--summary", summary_path]), 0)
             tests.save([tests.Result("smarter-sh/a", "t", "main", status="failure")], path)
