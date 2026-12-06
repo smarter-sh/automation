@@ -1,0 +1,225 @@
+---
+#------------------------------------------------------------------------------
+# Failed Run Fix.
+#
+# Daily, looks through every smarter-sh repository that isn't archived for
+# GitHub Actions workflows whose newest run of the last 25 hours failed, other
+# than the tests: a workflow whose name holds "test", in any case, is left to
+# the Repository Tests job. Only runs on a long-lived branch (the default
+# branch, main, alpha or beta) of the repository itself, started by a schedule,
+# a push, a release or a person, count: a pull request's run holds code and
+# text that anyone can write, and its log would reach Claude Code.
+#
+# For each failure, newest first and at most max-fixes of them, Claude Code
+# reads the failed steps' log and a checkout of the branch, following
+# .github/prompts/failed-run-fix.md, and either
+#   - fixes it in the checkout: the change is proposed as a draft pull request
+#     into the branch that failed, on a new branch
+#     automation/fix-failed-run/<branch>/<workflow>-<run id>;
+#   - calls it transient (a registry or network outage): re-run it;
+#   - or calls it a job for a person, and says what to do.
+# A workflow that already has an open pull request from an earlier run is
+# left alone, and costs nothing. Nothing is ever force-pushed or merged.
+#
+# Then writes the summary on the run's page, with each diagnosis, and posts
+# one message to Slack: the bullet list of pull request urls, then what needs
+# a person, what to re-run, and what this run couldn't do. A day without
+# failures posts a clean bill of health. The run fails only when this workflow
+# itself failed at something (listing, Claude Code, pushing).
+#
+# The logic is in scripts/failed_runs/, whose tests are in scripts/tests.
+#
+# Safety. The logs are untrusted: anything a build prints can end up in them.
+#   - Claude Code holds no credential but its Anthropic one: the PAT is only in
+#     the steps before and after it, its environment is rebuilt from a short
+#     list of safe variables, and this checkout keeps no GITHUB_TOKEN.
+#   - Its tools are Read, Grep, Glob, Edit, Write and read-only commands, in
+#     .github/prompts/failed-run-fix.settings.json: no git push, gh or curl.
+#     It may read only the checkout, the run's log, and .github/prompts.
+#   - Harden-Runner blocks every outbound connection except to the hosts below.
+#   - The fix is copied into a fresh checkout, so git never runs with the PAT
+#     in a folder that Claude could write to, and pushed only if it is small
+#     (20 files, 400 lines) and adds no credential, and, under .github/, no
+#     secret and no pull_request_target: the pushed branch's workflows run.
+#   - Pull requests are drafts, and a maintainer reviews them.
+#
+# Secrets:
+#   PAT                       a GitHub classic personal access token, ghp_..., with the
+#                             public_repo and workflow scopes: lists the runs, reads
+#                             their logs, pushes the fix branches and opens the pull
+#                             requests (the workflow scope for fixes to .github/workflows/).
+#                             Without it, the run fails.
+#   CLAUDE_CODE_OAUTH_TOKEN   Claude Code, billed to a Claude subscription. Used instead of
+#                             ANTHROPIC_API_KEY when it is set.
+#   ANTHROPIC_API_KEY         Claude Code, billed to Anthropic API credit.
+#   SLACK_BOT_TOKEN           optional: the Smarter Slack app's bot token; the bot must be in
+#                             #smarter, with chat:write. Without it, nothing is posted.
+#------------------------------------------------------------------------------
+name: Failed Run Fix
+
+on:
+  schedule:
+    - cron: "43 10 * * *" # daily, 10:43 UTC
+  workflow_dispatch:
+    inputs:
+      repository:
+        description: "Only this repository, e.g. smarter-cli. Empty looks at all of them."
+        required: false
+        type: string
+        default: ""
+      hours:
+        description: "How far back to look for failed runs, in hours."
+        required: false
+        type: string
+        default: "25"
+      max-fixes:
+        description: "The most failures that Claude Code looks at."
+        required: false
+        type: string
+        default: "5"
+      max-budget-usd:
+        description: "The most that Claude Code may spend on each failure, in US dollars."
+        required: false
+        type: string
+        default: "5"
+      dry-run:
+        description: "Diagnose and report only: push nothing, open no pull request, and post nothing to Slack."
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: failed-run-fix
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  REPOSITORY: ${{ inputs.repository || '' }}
+  HOURS: ${{ inputs.hours || '25' }}
+  MAX_FIXES: ${{ inputs.max-fixes || '5' }}
+  MAX_BUDGET_USD: ${{ inputs.max-budget-usd || '5' }}
+  DRY_RUN: ${{ inputs.dry-run && 'true' || 'false' }}
+  RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+  CLAUDE_CODE_VERSION: "2.1.316"
+  CLAUDE_MODEL: "claude-opus-5-5"
+  SLACK_CHANNEL: "smarter"
+
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      # Must be the first step. Blocks every outbound connection except to these hosts, for the
+      # whole job: GitHub (the API, clones, pushes, and run logs, which download from Azure
+      # storage), Node.js and npm (Claude Code), the Anthropic API, and Slack.
+      - name: Harden the runner
+        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        with:
+          egress-policy: block
+          disable-telemetry: true
+          disable-sudo-and-containers: true
+          allowed-endpoints: >
+            github.com:443
+            api.github.com:443
+            codeload.github.com:443
+            raw.githubusercontent.com:443
+            objects.githubusercontent.com:443
+            release-assets.githubusercontent.com:443
+            *.actions.githubusercontent.com:443
+            *.blob.core.windows.net:443
+            nodejs.org:443
+            registry.npmjs.org:443
+            api.anthropic.com:443
+            slack.com:443
+
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set the paths
+        shell: bash
+        run: |
+          {
+            echo "FAILURES=$RUNNER_TEMP/failures.json"
+            echo "WORK_DIR=$RUNNER_TEMP/failed-runs"
+          } >> "$GITHUB_ENV"
+
+      # Prints each failure's repository, workflow, branch and status; never a log.
+      - name: Find the failed runs
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.PAT }}
+        run: |
+          mkdir -p "$WORK_DIR"
+          python3 -E -s scripts/failed_runs/failed_run_fix.py find --failures "$FAILURES" \
+            --work-dir "$WORK_DIR" --hours "$HOURS" --max-fixes "$MAX_FIXES" --repository "$REPOSITORY"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+
+      - name: Install Claude Code
+        shell: bash
+        run: |
+          # npm's registry occasionally fails a download; try three times.
+          for attempt in 1 2 3; do
+            npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" && break
+            [ "$attempt" -eq 3 ] && exit 1
+            sleep 15
+          done
+          claude --version
+
+      # No PAT here. scripts/failed_runs/fix.py also starts Claude Code with an environment of
+      # its own, which holds only the Anthropic credential and a few safe variables.
+      - name: Diagnose and fix with Claude Code
+        shell: bash
+        timeout-minutes: 110
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          # no telemetry, error reporting or update checks: the runner allows only the hosts above.
+          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
+        run: |
+          args=(--failures "$FAILURES" --model "$CLAUDE_MODEL" --max-budget-usd "$MAX_BUDGET_USD")
+          if [[ "$DRY_RUN" == "true" ]]; then args+=(--dry-run); fi
+          python3 -E -s scripts/failed_runs/failed_run_fix.py fix "${args[@]}"
+
+      # A dry run checks each fix, as a real run would, and pushes nothing.
+      - name: Propose the fixes as draft pull requests
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.PAT }}
+        run: |
+          args=(--failures "$FAILURES" --run-url "$RUN_URL")
+          if [[ "$DRY_RUN" == "true" ]]; then args+=(--dry-run); fi
+          python3 -E -s scripts/failed_runs/failed_run_fix.py publish "${args[@]}"
+
+      # fails when this workflow failed at something: listing runs, Claude Code, pushing.
+      - name: Summarize
+        if: always()
+        shell: bash
+        run: |
+          args=(--failures "$FAILURES" --run-url "$RUN_URL" --hours "$HOURS" --summary "$GITHUB_STEP_SUMMARY")
+          if [[ "$DRY_RUN" == "true" ]]; then args+=(--dry-run); fi
+          python3 -E -s scripts/failed_runs/failed_run_fix.py report "${args[@]}" > "$RUNNER_TEMP/slack.txt"
+
+      # One message per run. A Slack outage must never fail the run. A dry run prints it instead.
+      - name: Post to Slack
+        if: always()
+        continue-on-error: true
+        shell: bash
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+        run: |
+          args=(--channel "$SLACK_CHANNEL")
+          if [[ "$DRY_RUN" == "true" ]]; then args+=(--dry-run); fi
+          python3 -I scripts/slack_post.py "${args[@]}" < "$RUNNER_TEMP/slack.txt"
+
+      - name: Remove the checkouts and logs
+        if: always()
+        shell: bash
+        run: rm -rf "$WORK_DIR" "$HOME/.config/gh"
