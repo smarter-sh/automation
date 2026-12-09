@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 
 from github_cli import api_pages
 from health.common import (
+    ISSUE_LABELS,
     add_finding,
     finding_sort_key,
     is_organization_repository,
@@ -85,6 +86,24 @@ def parse_timestamp(value: str) -> datetime | None:
     return parsed
 
 
+def is_health_issue(issue: dict) -> bool:
+    """Check whether an issue is one that a health scan keeps, which this report leaves out.
+
+    :param issue: One issue or pull request from the issues endpoint.
+    :returns: Whether it has one of the labels in :data:`ISSUE_LABELS`.
+    """
+    labels = issue.get("labels")
+    if not isinstance(labels, list):
+        return False
+    health_labels = ISSUE_LABELS.values()
+    for label in labels:
+        if not isinstance(label, dict):
+            continue
+        if label.get("name") in health_labels:
+            return True
+    return False
+
+
 def check_stale_issue(results: dict, repository: str, issue: dict, cutoff: datetime) -> None:
     """Report one issue or pull request if it was opened before the cutoff.
 
@@ -95,6 +114,9 @@ def check_stale_issue(results: dict, repository: str, issue: dict, cutoff: datet
     """
     if not has_issue_metadata(issue):
         record_error(results, "Issue metadata")
+        return
+    # The scans' own issues are rewritten on every run; reporting them as stale would be noise.
+    if is_health_issue(issue):
         return
     created_at = parse_timestamp(issue["created_at"])
     if created_at is None:

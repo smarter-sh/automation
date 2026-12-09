@@ -45,6 +45,19 @@ class TestStaleScan(unittest.TestCase):
         self.assertEqual(len(results["findings"]), 2)
         self.assertEqual(categories, {"Issue", "Pull request"})
 
+    def test_skips_the_health_scans_own_issues(self):
+        old = "2026-09-01T12:00:00Z"
+        results = stale.new_results("stale")
+        report_issue = {
+            "number": 4,
+            "title": "Workflow security hygiene: 2 finding(s)",
+            "html_url": "https://example.test/4",
+            "created_at": old,
+            "labels": [{"name": "health-workflow"}],
+        }
+        stale.check_stale_issue(results, REPOSITORY, report_issue, NOW)
+        self.assertEqual(results["findings"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

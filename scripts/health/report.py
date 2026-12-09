@@ -43,6 +43,22 @@ def slack_error_lines(errors: dict) -> list[str]:
     return lines
 
 
+def slack_issue_line(issues: dict) -> str:
+    """Link the repositories' issues that the ``issues`` command opened or updated.
+
+    :param issues: The results' ``issues`` outcome from :func:`health.issues.publish_issues`.
+    :returns: The Slack line, or an empty string when there are no issues to link.
+    """
+    links = []
+    for repository, url in sorted(issues["urls"].items()):
+        escaped_repository = slack_escape(repository)
+        links.append(f"<{url}|{escaped_repository}>")
+    if not links:
+        return ""
+    joined = ", ".join(links)
+    return f"GitHub issues: {joined}"
+
+
 def slack_message(results: dict, run_url: str) -> str:
     """Format detailed findings for Slack.
 
@@ -69,6 +85,10 @@ def slack_message(results: dict, run_url: str) -> str:
             lines.append(f"• {omitted} more finding(s) omitted; see the run summary counts.")
         if errors:
             lines.extend(slack_error_lines(errors))
+    if "issues" in results:
+        issue_line = slack_issue_line(results["issues"])
+        if issue_line:
+            lines.append(issue_line)
     lines.append(f"<{run_url}|View workflow run>")
     return "\n".join(lines)
 
@@ -95,8 +115,14 @@ def write_report(results: dict, run_url: str, summary_path: str, slack_path: str
     if results["kind"] == "stale":
         threshold = f"- Age threshold: older than {results['months']} calendar month(s), before {results['cutoff']}."
         summary.insert(2, threshold)
+    if "issues" in results:
+        issues = results["issues"]
+        opened = len(issues["urls"])
+        summary.append(
+            f"- GitHub issues: {opened} opened or updated, {issues['closed']} closed, {issues['failed']} failed."
+        )
     summary.append(
-        "- Detailed findings are prepared for #general; "
+        "- Detailed findings are prepared for #general and each repository's issue; "
         "repository and issue details are omitted from this public summary."
     )
     summary.append(f"- Run: {run_url}")

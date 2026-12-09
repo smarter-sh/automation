@@ -7,12 +7,19 @@
 # It reports only and never closes or comments on items. Findings go to
 # #general; the public run summary contains counts only.
 #
+# Each repository with findings also gets one GitHub issue, labeled
+# health-stale, which later runs rewrite, and close once the repository has
+# no findings (after a complete scan only). A dry run writes no issue.
+#
 # The logic is in scripts/health/organization_health.py, whose tests are in scripts/tests.
 #
 # Secrets:
 #   PAT              a GitHub token with repository issues and organization
 #                    metadata read access. Its owner must be able to read every
 #                    organization's repository.
+#                    It also creates labels and opens, edits and closes
+#                    issues, which needs public_repo (repo for private
+#                    repositories).
 #   SLACK_BOT_TOKEN  optional: chat:write.public, or the bot must be a member
 #                    of #general. Without it, nothing is posted.
 #------------------------------------------------------------------------------
@@ -29,7 +36,7 @@ on:
         type: number
         default: 1
       dry-run:
-        description: "Check and report counts only; post nothing to Slack."
+        description: "Check and report counts only: open no issue, and post nothing to Slack."
         required: false
         type: boolean
         default: false
@@ -63,6 +70,15 @@ jobs:
         run: |
           python3 -E -s scripts/health/organization_health.py run stale \
             --months "${MONTHS:-1}" --results "$RUNNER_TEMP/results.json"
+
+      - name: Open, update or close each repository's issue
+        if: always() && env.DRY_RUN != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.PAT }}
+        run: |
+          python3 -E -s scripts/health/organization_health.py issues \
+            --results "$RUNNER_TEMP/results.json" --run-url "$RUN_URL"
 
       - name: Summarize findings
         if: always()

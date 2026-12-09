@@ -14,20 +14,24 @@ The four scans read metadata from every repository in the ``smarter-sh`` organiz
 ``stale``
     Report open pull requests and issues older than a calendar-month threshold.
 
-The scans are read-only apart from installing packages into temporary runner directories.
-Findings are saved as JSON for the workflow summary and Slack report. The public Actions summary
-contains counts only; detailed repository and item information is written only to Slack.
+The scans themselves are read-only apart from installing packages into temporary runner
+directories. Findings are saved as JSON for the workflow summary and Slack report. The public
+Actions summary contains counts only; detailed repository and item information is written to Slack
+and, by the ``issues`` command, to one GitHub issue per scan in each repository with findings
+(see ``health.issues``).
 
 Run a scan from the repository root::
 
     python3 -E -s scripts/health/organization_health.py run security --results results.json
     python3 -E -s scripts/health/organization_health.py run stale --months 1 --results results.json
+    python3 -E -s scripts/health/organization_health.py issues --results results.json --run-url URL
     python3 -E -s scripts/health/organization_health.py report --results results.json \\
         --run-url URL --summary summary.md --slack-output slack.txt
 
 This module is the command line. Each scan is in its own module: ``health.security``,
-``health.workflows``, ``health.packages`` and ``health.stale``. ``health.report`` writes the
-summary and the Slack message, and ``health.common`` holds what they share.
+``health.workflows``, ``health.packages`` and ``health.stale``. ``health.issues`` keeps each
+repository's issue, ``health.report`` writes the summary and the Slack message, and
+``health.common`` holds what they share.
 
 The script uses the Python standard library and ``gh`` (authenticated through ``GH_TOKEN``).
 Tests replace all GitHub, registry, and package-manager calls.
@@ -46,6 +50,7 @@ if SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, SCRIPTS_DIR)
 
 from health.common import new_results  # noqa: E402
+from health.issues import publish_issues  # noqa: E402
 from health.packages import scan_packages  # noqa: E402
 from health.report import write_report  # noqa: E402
 from health.security import scan_security  # noqa: E402
@@ -54,7 +59,7 @@ from health.workflows import scan_workflows  # noqa: E402
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Build the command-line parser, with its ``run`` and ``report`` commands.
+    """Build the command-line parser, with its ``run``, ``issues`` and ``report`` commands.
 
     :returns: The argument parser.
     """
@@ -64,6 +69,9 @@ def build_parser() -> argparse.ArgumentParser:
     scan_parser.add_argument("kind", choices=("security", "workflow", "packages", "stale"))
     scan_parser.add_argument("--results", required=True)
     scan_parser.add_argument("--months", type=int, default=1)
+    issues_parser = commands.add_parser("issues", help="open, update and close each repository's issue")
+    issues_parser.add_argument("--results", required=True)
+    issues_parser.add_argument("--run-url", required=True)
     report_parser = commands.add_parser("report", help="write the Actions summary and Slack message")
     report_parser.add_argument("--results", required=True)
     report_parser.add_argument("--run-url", required=True)
@@ -115,11 +123,32 @@ def log_counts(results: dict) -> None:
         print(f"error: {error}: {count}", file=sys.stderr)
 
 
+def update_issues(results_path: str, run_url: str) -> int:
+    """Bring the repositories' issues in line with saved results, and save their URLs with them.
+
+    :param results_path: The results file of a ``run``, which gets the issues' outcome added.
+    :param run_url: The workflow run's URL, which the issues link.
+    :returns: 0 when every issue was written, 1 when any write failed.
+    :raises OSError: If the results file cannot be read or written.
+    :raises ValueError: If the saved JSON is invalid.
+    """
+    path = Path(results_path)
+    saved_results = path.read_text(encoding="utf-8")
+    results = json.loads(saved_results)
+    outcome = publish_issues(results, run_url)
+    results["issues"] = outcome
+    results_json = json.dumps(results)
+    path.write_text(results_json, encoding="utf-8")
+    if outcome["failed"]:
+        return 1
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run one report, writing its data to a temporary file.
 
     :param argv: Optional command-line arguments, excluding the program name.
-    :returns: 0 on a complete scan, findings or not; 1 if any GitHub API request failed.
+    :returns: 0 on a complete scan, findings or not; 1 if any GitHub API request or issue write failed.
     :raises OSError: If the results or report files cannot be read or written.
     :raises ValueError: If the requested scan parameters or saved JSON are invalid.
     """
@@ -131,6 +160,9 @@ def main(argv: list[str] | None = None) -> int:
         results = json.loads(saved_results)
         write_report(results, args.run_url, args.summary, args.slack_output)
         return 0
+
+    if args.command == "issues":
+        return update_issues(args.results, args.run_url)
 
     if args.kind == "stale" and args.months < 1:
         parser.error("--months must be a positive integer")
