@@ -19,6 +19,17 @@ DISPLAY_NAMES = {
     "stale": "Stale pull requests and issues",
 }
 
+ISSUE_LABELS = {
+    "security": "health-security",
+    "workflow": "health-workflow",
+    "packages": "health-packages",
+    "stale": "health-stale",
+}
+"""The label of the issue each scan opens in a repository with findings, by scan name.
+
+It is how a later run finds the issue again, so a repository has at most one open issue per scan.
+"""
+
 
 WORKFLOW_PATH_PATTERN = r"\.github/workflows/[^/]+\.ya?ml"
 

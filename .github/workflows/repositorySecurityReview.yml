@@ -5,8 +5,12 @@
 # Every Monday night Central time, reviews Actions token defaults, default
 # branch protections, secret scanning, and Dependabot alerts/security updates
 # across every public smarter-sh repository (private ones have none of these
-# on GitHub's Free plan). It reports deviations to #general and changes
-# nothing. The public run summary contains counts only.
+# on GitHub's Free plan). It reports deviations to #general and changes no
+# setting. The public run summary contains counts only.
+#
+# Each repository with findings also gets one GitHub issue, labeled
+# health-security, which later runs rewrite, and close once the repository has
+# no findings (after a complete scan only). A dry run writes no issue.
 #
 # The logic is in scripts/health/organization_health.py, whose tests are in scripts/tests.
 #
@@ -14,7 +18,8 @@
 #   PAT              a GitHub token with read access to repository settings and
 #                    organization metadata. Its owner must be an organization
 #                    owner with admin access to every repository. A classic
-#                    PAT needs repo and admin:org scopes.
+#                    PAT needs repo and admin:org scopes. It also creates
+#                    labels and opens, edits and closes issues.
 #   SLACK_BOT_TOKEN  optional: chat:write.public, or the bot must be a member
 #                    of #general. Without it, nothing is posted.
 #------------------------------------------------------------------------------
@@ -26,7 +31,7 @@ on:
   workflow_dispatch:
     inputs:
       dry-run:
-        description: "Check and report counts only; post nothing to Slack."
+        description: "Check and report counts only: open no issue, and post nothing to Slack."
         required: false
         type: boolean
         default: false
@@ -59,6 +64,15 @@ jobs:
         run: |
           python3 -E -s scripts/health/organization_health.py run security \
             --results "$RUNNER_TEMP/results.json"
+
+      - name: Open, update or close each repository's issue
+        if: always() && env.DRY_RUN != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.PAT }}
+        run: |
+          python3 -E -s scripts/health/organization_health.py issues \
+            --results "$RUNNER_TEMP/results.json" --run-url "$RUN_URL"
 
       - name: Summarize findings
         if: always()

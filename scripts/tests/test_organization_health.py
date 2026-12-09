@@ -45,6 +45,24 @@ class TestReports(unittest.TestCase):
         self.assertNotIn("private issue title", summary)
         self.assertIn("private issue title", slack)
 
+    def test_issues_are_linked_in_slack_and_counted_in_the_summary(self):
+        results = {
+            "kind": "workflow",
+            "repositories_scanned": 1,
+            "findings": [],
+            "errors": {},
+            "issues": {"urls": {REPOSITORY: "https://example.test/issues/7"}, "closed": 2, "failed": 0},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            summary_path = Path(directory) / "summary.md"
+            slack_path = Path(directory) / "slack.txt"
+            health_report.write_report(results, "https://example.test/run", str(summary_path), str(slack_path))
+            summary = summary_path.read_text(encoding="utf-8")
+            slack = slack_path.read_text(encoding="utf-8")
+        self.assertIn("GitHub issues: 1 opened or updated, 2 closed, 0 failed.", summary)
+        self.assertNotIn(REPOSITORY, summary)
+        self.assertIn(f"GitHub issues: <https://example.test/issues/7|{REPOSITORY}>", slack)
+
     def test_report_command_reads_saved_results_without_rescanning(self):
         results = {
             "kind": "security",
