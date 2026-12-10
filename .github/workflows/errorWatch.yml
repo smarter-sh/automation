@@ -121,7 +121,7 @@ jobs:
       # The newest state of this environment: no cache has this run's key, so restore-keys picks the
       # most recent one that starts with the prefix.
       - name: Restore the state
-        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/error-watch
           key: error-watch-${{ env.ENVIRONMENT }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -139,7 +139,7 @@ jobs:
 
       - name: Configure AWS credentials
         if: steps.due.outputs.probe == 'true'
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
@@ -183,7 +183,7 @@ jobs:
 
       - name: Save the state
         if: steps.update.outcome == 'success' && env.DRY_RUN != 'true'
-        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/error-watch
           key: error-watch-${{ env.ENVIRONMENT }}-${{ github.run_id }}-${{ github.run_attempt }}

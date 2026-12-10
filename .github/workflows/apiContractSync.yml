@@ -220,13 +220,13 @@ jobs:
 
       - name: Set up Node.js
         if: matrix.toolchain == 'node'
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node-version }}
 
       - name: Set up Go
         if: matrix.toolchain == 'go'
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: consumer/go.mod
 
@@ -277,7 +277,7 @@ jobs:
 
       - name: Upload the result
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: api-contract-sync-${{ matrix.repository }}
           path: ${{ runner.temp }}/result/
@@ -295,7 +295,7 @@ jobs:
           persist-credentials: false
 
       - name: Download the results
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: api-contract-sync-*
           path: ${{ runner.temp }}/results
