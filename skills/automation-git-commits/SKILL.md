@@ -93,4 +93,26 @@ Written for a reviewer with no context, six months from now:
 
 1. `git status` and `git diff --stat`, so the message describes the working tree, not your memory of it.
 2. Measure the header with `wc -c`.
-3. Start your reply with a one-line `Written for:` note naming the audience.
+3. **Run the message through the commit-msg hook, and see it pass, before you hand the command over.** The user
+   runs it, so a message that fails costs them a failed commit. Re-reading the rules isn't a check.
+4. Start your reply with a one-line `Written for:` note naming the audience.
+
+## Checking a message with commitlint
+
+The hook's entry is `commitlint --edit` with no file name, so it always reads `.git/COMMIT_EDITMSG`:
+`pre-commit run commitlint --hook-stage commit-msg --commit-msg-filename <file>` checks that file, **not**
+`<file>`. Running a `commitlint` binary from `~/.cache/pre-commit` directly can fail for reasons unrelated to the
+message (`Found rules without implementation`), because it loads other config packages. Neither is a valid check.
+
+Run the hook exactly as git does, in a throwaway repository in the scratchpad, never in this one:
+
+```bash
+T=<scratchpad>/commitlint-check && mkdir -p $T && cd $T && { [ -d .git ] || git init -q; } && \
+cp <repo>/commitlint.config.js <repo>/.pre-commit-config.yaml . && \
+printf '%s\n\n%s\n\n%s\n' "<header>" "<body>" "Co-authored-by: Lawrence McDaniel <lpm0073@gmail.com>" > .git/COMMIT_EDITMSG && \
+<repo>/venv/bin/pre-commit run commitlint --hook-stage commit-msg --commit-msg-filename .git/COMMIT_EDITMSG
+```
+
+A check that can't fail proves nothing: also run a message you know is wrong (a header over 72 characters) and
+see it fail, the first time in a session. A check that passes the bad message too is broken: fix the check, and
+don't report a pass.

@@ -1,0 +1,358 @@
+---
+#------------------------------------------------------------------------------
+# Intrusion Watch.
+#
+# Every six hours, finds the obvious intrusion probes that reached the deployed
+# platform in the last whole six-hour period (00-06, 06-12, 12-18 or 18-24
+# UTC, so a run that starts late still reads exactly one period): requests for
+# /.env, /.git/config, /wp-login.php, VPN appliances' login pages, backups,
+# path traversal and the like, which no real user of a Django application ever
+# sends. It reads every pod's log of the period from the environment's Loki, as
+# the Error Watch does, and the ingress's (Traefik's) access log, which alone
+# knows the client addresses.
+#
+# It posts one message to Slack when the period had a probe (and nothing when
+# it had none): each burst's time, what it probed for and a sample of its
+# paths, how many addresses and networks it came from (the busiest addresses
+# linked to their public abuse reports), the tools its user agents name, how
+# it likely found us, whether its campaign (its list of paths) was seen before,
+# how the platform answered each probe, and a short analyst's note by Claude.
+#
+# It also checks the platform's answers. A probe that was served (2xx, 3xx),
+# failed (5xx), or counted toward no throttle, and a burst of 10 or more probes
+# that was never slowed down, is a shortcoming. When one is new, or was last
+# reviewed more than a week ago, Claude Code reads smarter's middleware,
+# following .github/prompts/intrusion-watch.md, opens an issue for each cause,
+# and a draft pull request when the fix is small and safe, through the Smarter
+# Project MCP server; a second Slack message lists them.
+#
+# State. The campaigns seen (their paths, networks and user agents, never an
+# address: a fork's pull request can read this repository's caches) and when
+# each shortcoming was last reviewed are a small JSON file in the Actions
+# cache, saved under a new key by each run. The first run, with no state, also
+# reads the 66 hours before its period, the rest of what Loki keeps.
+#
+# The logic is in scripts/intrusion_watch/, which reads Loki with
+# scripts/pod_log/loki.py, runs Claude Code as scripts/pod_log/review.py does,
+# and posts with scripts/slack_post.py. Their tests are in scripts/tests.
+#
+# Secrets:
+#   AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION, EKS_CLUSTER_NAME
+#                             read Loki, through a kubectl port-forward, and the
+#                             ingress's log (kubectl logs in the traefik namespace).
+#                             Read-only. Without access to the traefik namespace, the
+#                             message says the sources are unknown.
+#   CLAUDE_CODE_OAUTH_TOKEN   Claude Code, billed to a Claude subscription. Used instead of
+#                             ANTHROPIC_API_KEY when it is set.
+#   ANTHROPIC_API_KEY         Claude Code, billed to Anthropic API credit. Without either,
+#                             the message has no analyst's note, and the review fails.
+#   PAT                       a GitHub classic personal access token, ghp_..., with the
+#                             public_repo scope. It is sent only to the MCP server, which
+#                             writes the issues and pull requests with it.
+#   SLACK_BOT_TOKEN           optional: the Smarter Slack app's bot token, with chat:write,
+#                             and the bot a member of #smarter. Without it, nothing is posted.
+#
+# Safety. Every path and user agent in these logs was written by a scanner:
+#   - The analyst's note runs Claude with no tools at all, on the results
+#     without the addresses, and its answer is escaped and cut short.
+#   - The review follows the Pod Log Review's design: Claude holds no AWS,
+#     Kubernetes or GitHub credential, its tools are read-only but the MCP
+#     server's, which checks every write, and Harden-Runner blocks every
+#     outbound connection except to the hosts below.
+#   - This repository's workflow logs are public: the scripts print counts
+#     only, the run's summary gives counts and category names only, and the
+#     results, which hold the addresses, are neither printed nor uploaded.
+#------------------------------------------------------------------------------
+name: Intrusion Watch
+
+on:
+  schedule:
+    - cron: "37 */6 * * *" # every six hours, at 00:37, 06:37, 12:37 and 18:37 UTC
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "The environment whose logs to read."
+        required: true
+        type: choice
+        default: prod
+        options:
+          - prod
+          - alpha
+          - beta
+          - next
+      window-end:
+        description: "The end of the six hours to read, e.g. 2026-12-10T12:00:00Z. Empty: the last whole period."
+        required: false
+        type: string
+        default: ""
+      pr-base:
+        description: "The branch that fix pull requests merge into."
+        required: false
+        type: string
+        default: "alpha"
+      max-budget-usd:
+        description: "The most that Claude Code's review may spend, in US dollars."
+        required: false
+        type: string
+        default: "10"
+      dry-run:
+        description: "Check and report only: post nothing to Slack, write nothing to GitHub, save no state."
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: intrusion-watch-${{ inputs.environment || 'prod' }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  ENVIRONMENT: ${{ inputs.environment || 'prod' }}
+  NAMESPACE_BASE: "smarter-ubc"
+  PLATFORM_SUBDOMAIN: "ubc"
+  ROOT_DOMAIN: "smarter.sh"
+  WINDOW_END: ${{ inputs.window-end || '' }}
+  PR_BASE: ${{ inputs.pr-base || 'alpha' }}
+  MAX_NEW_ISSUES: "3"
+  MAX_COMMENTS: "3"
+  MAX_PULL_REQUESTS: "2"
+  MAX_BUDGET_USD: ${{ inputs.max-budget-usd || '10' }}
+  DRY_RUN: ${{ inputs.dry-run && 'true' || 'false' }}
+  RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+  CLAUDE_CODE_VERSION: "2.1.316"
+  # the review reads code and writes issues; the note is three sentences.
+  CLAUDE_MODEL: "claude-opus-5-5"
+  ANALYST_MODEL: "claude-sonnet-5-5"
+  # The MCP server that holds the GitHub tools: the prod platform's, whichever environment is watched.
+  MCP_SERVER_URL: "https://ubc.smarter.sh/api/v1/mcp/smarter-project/"
+  # Where to post. The Slack app's bot must be a member.
+  SLACK_CHANNEL: "smarter"
+  # no telemetry, error reporting or update checks: the runner allows only the hosts below.
+  CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      # Must be the first step. Blocks every outbound connection except to these hosts,
+      # for the whole job: GitHub (checkout, Node.js), AWS (STS and the EKS API), npm
+      # (Claude Code), the Anthropic API, the MCP server, and Slack. Telemetry is off
+      # because StepSecurity's report on a public repository's run is public, and it
+      # would name the EKS API's host, which identifies the cluster.
+      - name: Harden the runner
+        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        with:
+          egress-policy: block
+          disable-telemetry: true
+          disable-sudo-and-containers: true
+          allowed-endpoints: >
+            github.com:443
+            api.github.com:443
+            codeload.github.com:443
+            raw.githubusercontent.com:443
+            objects.githubusercontent.com:443
+            release-assets.githubusercontent.com:443
+            *.actions.githubusercontent.com:443
+            nodejs.org:443
+            registry.npmjs.org:443
+            *.amazonaws.com:443
+            api.anthropic.com:443
+            ubc.smarter.sh:443
+            slack.com:443
+
+      # this repository, beside smarter/ rather than around it: Claude Code reads every
+      # CLAUDE.md above its working directory, and must see smarter's instructions only.
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: automation
+          persist-credentials: false
+
+      - name: Set the namespace, domain and paths
+        shell: bash
+        run: |
+          {
+            echo "NAMESPACE=${NAMESPACE_BASE}-${ENVIRONMENT}"
+            if [ "$ENVIRONMENT" = "prod" ]; then
+              echo "PLATFORM_DOMAIN=${PLATFORM_SUBDOMAIN}.${ROOT_DOMAIN}"
+            else
+              echo "PLATFORM_DOMAIN=${ENVIRONMENT}.${PLATFORM_SUBDOMAIN}.${ROOT_DOMAIN}"
+            fi
+            echo "SCRIPTS=$GITHUB_WORKSPACE/automation/scripts"
+            echo "SMARTER_DIR=$GITHUB_WORKSPACE/smarter"
+            echo "STATE_FILE=$RUNNER_TEMP/intrusion-watch-state/state.json"
+            echo "RESULTS_FILE=$RUNNER_TEMP/intrusion-watch/results.json"
+            echo "FACTS_FILE=$RUNNER_TEMP/intrusion-watch-facts/facts.json"
+            echo "NOTE_FILE=$RUNNER_TEMP/intrusion-watch/note.txt"
+          } >> "$GITHUB_ENV"
+
+      # The newest state of this environment: no cache has this run's key, so restore-keys picks the
+      # most recent one that starts with the prefix.
+      - name: Restore the state
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/intrusion-watch-state
+          key: intrusion-watch-${{ env.ENVIRONMENT }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: intrusion-watch-${{ env.ENVIRONMENT }}-
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      # The output names the cluster's ARN, which holds the AWS account id, so it is discarded.
+      - name: Configure kubectl
+        shell: bash
+        env:
+          EKS_CLUSTER_NAME: ${{ secrets.EKS_CLUSTER_NAME }}
+          AWS_REGION: ${{ secrets.AWS_REGION }}
+        run: |
+          aws eks --region "$AWS_REGION" update-kubeconfig --name "$EKS_CLUSTER_NAME" --alias "$EKS_CLUSTER_NAME" >/dev/null
+
+      # A port-forward to the namespace's Loki, and kubectl logs of the ingress. Prints counts only.
+      - name: Find the probes
+        id: probe
+        shell: bash
+        env:
+          EKS_CLUSTER_NAME: ${{ secrets.EKS_CLUSTER_NAME }}
+        run: |
+          python3 -E -s "$SCRIPTS/intrusion_watch/watch.py" probe --context "$EKS_CLUSTER_NAME" \
+            --namespace "$NAMESPACE" --state "$STATE_FILE" --results "$RESULTS_FILE" --window-end "$WINDOW_END"
+
+      - name: Remove the cluster credentials
+        if: always()
+        shell: bash
+        run: |
+          rm -rf "$HOME/.kube"
+          {
+            echo "AWS_ACCESS_KEY_ID="
+            echo "AWS_SECRET_ACCESS_KEY="
+            echo "AWS_SESSION_TOKEN="
+          } >> "$GITHUB_ENV"
+
+      # What Claude may read of the results: everything but the addresses.
+      - name: Write the facts for Claude
+        if: steps.probe.outputs.probes != '0'
+        shell: bash
+        run: python3 -E -s "$SCRIPTS/intrusion_watch/watch.py" facts --results "$RESULTS_FILE" --facts "$FACTS_FILE"
+
+      - name: Set up Node.js
+        if: steps.probe.outputs.probes != '0'
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+
+      - name: Install Claude Code
+        if: steps.probe.outputs.probes != '0'
+        shell: bash
+        run: |
+          # npm's registry occasionally fails a download; try three times.
+          for attempt in 1 2 3; do
+            npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" && break
+            [ "$attempt" -eq 3 ] && exit 1
+            sleep 15
+          done
+          claude --version
+
+      # Claude with no tools: three sentences on what the probes resemble. Never fails the run.
+      - name: Write the analyst's note
+        if: steps.probe.outputs.probes != '0'
+        continue-on-error: true
+        shell: bash
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          python3 -E -s "$SCRIPTS/intrusion_watch/analyst.py" --facts "$FACTS_FILE" --note "$NOTE_FILE" \
+            --model "$ANALYST_MODEL"
+
+      - name: Tell Slack, and summarize
+        if: always() && steps.probe.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+        run: |
+          args=(--results "$RESULTS_FILE" --channel "$SLACK_CHANNEL" --where "$PLATFORM_DOMAIN" \
+            --run-url "$RUN_URL" --note "$NOTE_FILE" --summary "$GITHUB_STEP_SUMMARY")
+          if [ "$DRY_RUN" = "true" ]; then args+=(--dry-run); fi
+          python3 -E -s "$SCRIPTS/intrusion_watch/watch.py" post "${args[@]}"
+
+      # The review: only when a shortcoming is due. Claude Code runs here, and reads its code and history.
+      - name: Checkout smarter
+        if: steps.probe.outputs.review == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: smarter-sh/smarter
+          path: smarter
+          fetch-depth: 0
+          persist-credentials: false
+
+      # The PAT is written only here, to a file outside the folders that Claude can read, and
+      # reaches only the MCP server. A dry run sends no token, so the server lists no write tools.
+      - name: Configure the Smarter Project MCP server
+        if: steps.probe.outputs.review == 'true'
+        shell: bash
+        env:
+          GITHUB_PAT: ${{ secrets.PAT }}
+        run: |
+          umask 077
+          mkdir -p "$RUNNER_TEMP/claude"
+          if [ "$DRY_RUN" = "true" ]; then
+            jq -n --arg url "$MCP_SERVER_URL" \
+              '{mcpServers: {"smarter-project": {type: "http", url: $url}}}' > "$RUNNER_TEMP/claude/mcp.json"
+          else
+            jq -n --arg url "$MCP_SERVER_URL" --arg auth "Bearer $GITHUB_PAT" \
+              '{mcpServers: {"smarter-project": {type: "http", url: $url, headers: {Authorization: $auth}}}}' \
+              > "$RUNNER_TEMP/claude/mcp.json"
+          fi
+
+      - name: Review the defenses with Claude Code
+        id: review
+        if: steps.probe.outputs.review == 'true'
+        # leaves the job's last minutes for the summary, Slack, the state and the cleanup.
+        timeout-minutes: 60
+        shell: bash
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: python3 -E -s "$SCRIPTS/intrusion_watch/review.py" run
+
+      - name: Summarize the review
+        if: always() && steps.probe.outputs.review == 'true'
+        shell: bash
+        run: python3 -E -s "$SCRIPTS/intrusion_watch/review.py" summarize
+
+      # A second message, listing each issue and pull request, from the MCP server's results.
+      - name: Tell Slack what the review wrote to GitHub
+        if: always() && steps.probe.outputs.review == 'true' && env.DRY_RUN != 'true'
+        continue-on-error: true
+        shell: bash
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+        run: |
+          python3 -E -s "$SCRIPTS/intrusion_watch/review.py" slack --channel "$SLACK_CHANNEL" \
+            --title "Intrusion watch of ${PLATFORM_DOMAIN}: fixes for the shortcomings it found"
+
+      - name: Remember the review
+        if: steps.review.outcome == 'success' && env.DRY_RUN != 'true'
+        shell: bash
+        run: |
+          python3 -E -s "$SCRIPTS/intrusion_watch/watch.py" reviewed --state "$STATE_FILE" --results "$RESULTS_FILE"
+
+      - name: Save the state
+        if: always() && steps.probe.outcome == 'success' && env.DRY_RUN != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/intrusion-watch-state
+          key: intrusion-watch-${{ env.ENVIRONMENT }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Remove the results and the MCP configuration
+        if: always()
+        shell: bash
+        run: rm -rf "$RUNNER_TEMP/intrusion-watch" "$RUNNER_TEMP/intrusion-watch-facts" "$RUNNER_TEMP/claude" "$HOME/.kube"

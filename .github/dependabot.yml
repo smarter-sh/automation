@@ -1,17 +1,24 @@
 ---
 # Keeps the actions the workflows use, and the pre-commit hooks, current. Merging these pull requests also keeps
 # the repository active, so that GitHub doesn't disable its schedules after 60 days without a commit.
+#
+# Into alpha, like every other change: a bump merged straight into main is a commit that alpha doesn't
+# have, and the next alpha -> main pull request then conflicts with it. Dependabot reads this file from
+# main, so it applies once it is merged there.
 version: 2
 updates:
   - package-ecosystem: "github-actions"
     directory: "/"
+    target-branch: "alpha"
     schedule:
       interval: "monthly"
   - package-ecosystem: "pre-commit"
     directory: "/"
+    target-branch: "alpha"
     schedule:
       interval: "monthly"
   - package-ecosystem: "pip"
     directory: "/"
+    target-branch: "alpha"
     schedule:
       interval: "semiannually"
