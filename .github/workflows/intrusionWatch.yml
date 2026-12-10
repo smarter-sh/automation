@@ -143,7 +143,7 @@ jobs:
       # because StepSecurity's report on a public repository's run is public, and it
       # would name the EKS API's host, which identifies the cluster.
       - name: Harden the runner
-        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: block
           disable-telemetry: true
@@ -192,14 +192,14 @@ jobs:
       # The newest state of this environment: no cache has this run's key, so restore-keys picks the
       # most recent one that starts with the prefix.
       - name: Restore the state
-        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/intrusion-watch-state
           key: intrusion-watch-${{ env.ENVIRONMENT }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: intrusion-watch-${{ env.ENVIRONMENT }}-
 
       - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
@@ -243,7 +243,7 @@ jobs:
 
       - name: Set up Node.js
         if: steps.probe.outputs.probes != '0'
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
 
@@ -347,7 +347,7 @@ jobs:
 
       - name: Save the state
         if: always() && steps.probe.outcome == 'success' && env.DRY_RUN != 'true'
-        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/intrusion-watch-state
           key: intrusion-watch-${{ env.ENVIRONMENT }}-${{ github.run_id }}-${{ github.run_attempt }}
