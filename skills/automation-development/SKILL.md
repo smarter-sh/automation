@@ -113,6 +113,28 @@ python3 -m unittest discover -s scripts/tests -t scripts
 You can't run a workflow locally. Say so in your summary, and give the user the dry-run command:
 `gh workflow run <file>.yml --ref <branch> -f dry-run=true`, then `gh run watch` or `gh run list --workflow <file>.yml`.
 
+### Check your work: a pass must be able to fail
+
+Before you say "passes" or hand the user a command, the check must be one that **would have failed on the
+mistake**. A green run with the wrong tool, the wrong file or the wrong version is not a check, and reporting it
+as one costs the user a failed commit, push or pull request.
+
+- **Run what CI runs, as CI runs it.** `tests.yml` runs `SKIP=commitlint pre-commit run --all-files
+--show-diff-on-failure` and `python3 -m unittest discover -v -s scripts/tests -t scripts`. Not `--files` on the
+  files you remember changing: `--all-files`.
+- **Your local hook environments can differ from CI's.** `~/.cache/pre-commit` keeps old installs, and an npm
+  hook can resolve to another version than CI's fresh install: prettier pinned at 4.0.0-alpha.8 once ran as
+  3.4.2 locally, passed a file, and failed it in CI. When a hook passes locally and fails in CI, don't guess why:
+  `venv/bin/pre-commit clean`, or install the tool fresh in the scratchpad, and check.
+- **Reproduce before you fix.** When CI failed, first make your check fail the same way on the unfixed file. Only a
+  check that reproduced the failure can show the fix worked. If it passes the unfixed file, the check is wrong:
+  say so, and fix the check.
+- **Control the check the first time.** Feed it something you know is wrong (a header over 72 characters, a
+  file you know prettier rewrites) and see it fail. A check that fails on everything, e.g. with a tool error, is
+  just as broken: read its output, don't stop at the exit code.
+- **Commit messages go through the commit-msg hook** before you hand them over: see `automation-git-commits`.
+- **Say what you checked and how**, and what you didn't. Never report a result you didn't see.
+
 ## Related repositories
 
 Local checkouts sit next to this one: `../smarter` (the platform; its `scripts/` and `skills/` hold code several
