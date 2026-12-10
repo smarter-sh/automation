@@ -140,7 +140,7 @@ or exposed anything), `severity: high` (probes fail with 5xx, or a defense is of
 example paths, the burst sizes), `## Diagnosis` (the code path, with links to the files at the base
 branch and line numbers; verified versus hypothesis), `## Suggested fix`, `## Severity`, then:
 
-```markdown
+```text
 ---
 
 Fingerprint: `<fingerprint>`
