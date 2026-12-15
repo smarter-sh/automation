@@ -2,10 +2,12 @@
 #------------------------------------------------------------------------------
 # Repository Security Review.
 #
-# Every Monday night Central time, reviews Actions token defaults, default
-# branch protections, secret scanning, and Dependabot alerts/security updates
-# across every public smarter-sh repository (private ones have none of these
-# on GitHub's Free plan). It reports deviations to #general and changes no
+# Every Monday night Central time, reviews Actions token defaults, secret
+# scanning, and the protection of default branches that have it (no force
+# pushes, no deletion) across every public smarter-sh repository (private
+# ones have none of these on GitHub's Free plan). A branch without
+# protection is not reported, and neither are Dependabot alerts, which are
+# off on purpose. It reports deviations to #general and changes no
 # setting. The public run summary contains counts only.
 #
 # Each repository with findings also gets one GitHub issue, labeled

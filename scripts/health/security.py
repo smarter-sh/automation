@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
-"""The ``security`` scan: token defaults, branch protection, secret scanning and Dependabot settings.
+"""The ``security`` scan: token defaults, branch protection and secret scanning.
 
 Part of :mod:`health.organization_health`, which runs it; see that module for the scans and how
 they are run. It uses only Python's standard library and ``gh``.
+
+Dependabot alerts and security updates are not checked: the project keeps them off on purpose. They
+open more pull requests and noise than they prevent harm, and Dependabot's scheduled version updates,
+which Dependabot Merge handles, keep the dependencies current instead.
 """
 
 import subprocess  # nosec B404: only for CalledProcessError
@@ -20,7 +24,7 @@ from health.common import (
 
 
 def scan_security() -> dict:
-    """Compare repository Actions, branch, secret scanning, and Dependabot settings.
+    """Compare repository Actions, branch and secret scanning settings.
 
     :returns: The scan results with findings and counts of incomplete API requests.
     """
@@ -48,7 +52,6 @@ def scan_repository_security(results: dict, item: dict) -> None:
         return
     check_secret_scanning(results, repository)
     check_actions_token_permissions(results, repository)
-    check_dependabot(results, repository)
     if not is_branch_name(default_branch):
         record_error(results, "Default branch")
         return
@@ -97,31 +100,11 @@ def check_actions_token_permissions(results: dict, repository: str) -> None:
         )
 
 
-def check_dependabot(results: dict, repository: str) -> None:
-    """Report a repository whose Dependabot alerts or security updates are off.
-
-    :param results: The mutable scan results.
-    :param repository: The repository's ``owner/name`` identifier.
-    """
-    settings_url = f"https://github.com/{repository}/settings/security_analysis"
-    checks = (
-        (f"repos/{repository}/vulnerability-alerts", "Dependabot alerts"),
-        (f"repos/{repository}/automated-security-fixes", "Dependabot security updates"),
-    )
-    for endpoint, label in checks:
-        try:
-            api_object(endpoint)
-        except subprocess.CalledProcessError as error:
-            if http_status(error) == "404":
-                add_finding(results, repository, label, f"{label} are not enabled.", settings_url)
-            else:
-                record_error(results, label, error)
-        except ValueError as error:
-            record_error(results, label, error)
-
-
 def check_branch_protection(results: dict, repository: str, default_branch: str) -> None:
-    """Report a default branch that has no protection, or allows force pushes or deletion.
+    """Report a protected default branch that allows force pushes or deletion.
+
+    A branch without protection is not a finding: the repositories that need it already have it, and
+    the others don't need it.
 
     :param results: The mutable scan results.
     :param repository: The repository's ``owner/name`` identifier.
@@ -132,18 +115,15 @@ def check_branch_protection(results: dict, repository: str, default_branch: str)
     try:
         protection = api_object(f"repos/{repository}/branches/{branch}/protection")
     except subprocess.CalledProcessError as error:
-        if http_status(error) == "404":
-            detail = f"The {default_branch} branch has no protection rules."
-            add_finding(results, repository, "Default branch protection", detail, branches_url)
-        else:
+        status = http_status(error)
+        is_unprotected = status == "404"
+        if not is_unprotected:
             record_error(results, "Branch protection", error)
         return
     except ValueError as error:
         record_error(results, "Branch protection", error)
         return
     if not protection:
-        web_url = f"https://github.com/{repository}"
-        add_finding(results, repository, "Default branch protection", "Protection rules are missing.", web_url)
         return
     # Required pull requests and rules that bind administrators are not checked on purpose:
     # semantic-release commits each release straight to the default branch with the PAT, as an

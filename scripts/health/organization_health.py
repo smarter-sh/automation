@@ -4,7 +4,7 @@
 The four scans read metadata from every repository in the ``smarter-sh`` organization:
 
 ``security``
-    Check Actions token defaults, branch protection, secret scanning, and Dependabot settings
+    Check Actions token defaults, branch protection and secret scanning
     of the public repositories.
 ``workflow``
     Check workflow files for full-SHA action pins, explicit token permissions, and job timeouts.
