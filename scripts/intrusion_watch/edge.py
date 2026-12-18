@@ -16,10 +16,6 @@ that header. Behind a CDN such as CloudFront, the first field is the whole ``X-F
 e.g. ``198.51.100.9, 203.0.113.7``: the CDN adds the address that connected to it at the end, and
 anything before that was written by the client, so only the last one is believed.
 
-The ingress refuses the commonest probes itself (smarter-infrastructure,
-``aws/terraform/smarter/edge-probe-paths.tf``, smarter-sh/smarter#1282). They never reach the platform,
-so its logs don't have them: :func:`refusals` gives them as the platform's own probes are given.
-
 Traefik's probe lines are read from the ingress Loki (smarter-infrastructure,
 ``aws/terraform/kubernetes_ingress/ingress_log.tf``), which keeps them for 14 days, through a ``kubectl
 port-forward`` (smarter-sh/smarter#1279). When that Loki can't be read, e.g. on a cluster that doesn't
@@ -49,8 +45,7 @@ SCRIPTS_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, SCRIPTS_DIR)
 
-from intrusion_watch.app_log import Probe  # noqa: E402
-from intrusion_watch.signatures import classify, normalize_path  # noqa: E402
+from intrusion_watch.signatures import classify  # noqa: E402
 from pod_log import loki as loki_api  # noqa: E402
 
 ACCESS_LINE = re.compile(
@@ -76,9 +71,6 @@ COVERAGE_LOOKBACK = timedelta(hours=24)
 
 Probes arrive by the thousand each day, so a Loki that ran before the period holds one.
 """
-
-REFUSED_OUTCOME = "edge"
-"""The outcome of a probe that the ingress refused: a key of :data:`intrusion_watch.app_log.OUTCOMES`."""
 
 UNROUTED = "-"
 """The router of a request that no router matched."""

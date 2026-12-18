@@ -11,7 +11,6 @@ from datetime import datetime, timezone
 from unittest import mock
 
 from intrusion_watch import edge
-from intrusion_watch.app_log import OUTCOMES
 from pod_log import loki as loki_api
 
 START = datetime(2026, 12, 10, 6, 0, tzinfo=timezone.utc)
