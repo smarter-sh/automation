@@ -352,6 +352,15 @@ class TestPortForward(unittest.TestCase):
         self.assertIn("41234:3100", command)
         self.assertEqual(command[-2:], ["--address", "127.0.0.1"])
 
+    def test_open_another_service(self):
+        """The ingress's Loki, in another namespace, is forwarded the same way."""
+        with mock.patch.object(pod_log_loki.subprocess, "Popen") as popen:
+            pod_log_loki.open_port_forward("ctx", "traefik", 41234, service="service/ingress-loki")
+        command = popen.call_args.args[0]
+        self.assertIn("service/ingress-loki", command)
+        self.assertNotIn("service/smarter-loki", command)
+        self.assertEqual(command[command.index("--namespace") + 1], "traefik")
+
     def test_close(self):
         running = mock.Mock(spec=subprocess.Popen)
         running.poll.return_value = None
