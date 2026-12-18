@@ -13,16 +13,16 @@ Usage::
 The intrusion watch (``.github/workflows/intrusionWatch.yml``) runs these steps:
 
 ``probe``
-    Takes the last whole period of ``--hours`` hours, e.g. 06:00 to 12:00 UTC, so that a run that starts
-    late still reads exactly one period and no two runs overlap. Reads every pod's log of the period
-    from Loki, through a ``kubectl port-forward``, and finds the probes in it
-    (:mod:`intrusion_watch.app_log`); reads the ingress's access log for their sources
-    (:mod:`intrusion_watch.edge`); groups them into bursts, and records each burst's campaign in the
-    state (:mod:`intrusion_watch.analysis`, :mod:`intrusion_watch.campaigns`). The first run, with
-    no campaign saved, also reads the 66 hours before the period, the rest of what Loki keeps, so that
-    "seen before?" has something to go on from the start. Writes the results file, and
-    ``probes=<count>`` and ``review=true`` (when a shortcoming is due for Claude Code's review) to
-    ``$GITHUB_OUTPUT``. Prints counts only.
+    Takes the last whole period of ``--hours`` hours, e.g. 06:00 to 12:00 UTC, so that a run that
+    starts late still reads exactly one period and no two runs overlap. Reads every pod's log of the
+    period from Loki, through a ``kubectl port-forward``, and finds the probes in it
+    (:mod:`intrusion_watch.app_log`); reads the ingress's access log for their sources, and for the
+    probes that the ingress refused itself (:mod:`intrusion_watch.edge`); groups them into bursts, and
+    records each burst's campaign in the state (:mod:`intrusion_watch.analysis`,
+    :mod:`intrusion_watch.campaigns`). The first run, with no campaign saved, also reads the 66 hours
+    before the period, the rest of what Loki keeps, so that "seen before?" has something to go on from
+    the start. Writes the results file, and ``probes=<count>`` and ``review=true`` (when a shortcoming
+    is due for Claude Code's review) to ``$GITHUB_OUTPUT``. Prints counts only.
 ``facts``
     Writes what Claude Code may read of the results: everything but the addresses.
 ``post``
@@ -399,6 +399,8 @@ def command_probe(args: argparse.Namespace) -> int:
         print(f"::notice::The ingress Loki could not be read, so kubectl logs was: {edge_log.loki_error}")
     if edge_log.error:
         print(f"::warning::The ingress's log could not be read: {edge_log.error}")
+    refused = edge.refusals(edge_log)
+    probes = probes + refused
     window = {"start": start, "end": end, "hours": args.hours}
     results = build_results(state, probes, edge_log, window)
     results["pods"] = pods

@@ -12,7 +12,13 @@ proxy protocol), the user agent, and the router, which names the namespace and t
 
 ``"-"`` as the router means that no router matched: a request for the load balancer's bare address
 or an unknown host. Traefik writes ``"-"`` for the user agent too unless it is configured to keep
-that header.
+that header. Behind a CDN such as CloudFront, the first field is the whole ``X-Forwarded-For`` header,
+e.g. ``198.51.100.9, 203.0.113.7``: the CDN adds the address that connected to it at the end, and
+anything before that was written by the client, so only the last one is believed.
+
+The ingress refuses the commonest probes itself (smarter-infrastructure,
+``aws/terraform/smarter/edge-probe-paths.tf``, smarter-sh/smarter#1282). They never reach the platform,
+so its logs don't have them: :func:`refusals` gives them as the platform's own probes are given.
 
 Traefik's probe lines are read from the ingress Loki (smarter-infrastructure,
 ``aws/terraform/kubernetes_ingress/ingress_log.tf``), which keeps them for 14 days, through a ``kubectl
@@ -43,11 +49,12 @@ SCRIPTS_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, SCRIPTS_DIR)
 
-from intrusion_watch.signatures import classify  # noqa: E402
+from intrusion_watch.app_log import Probe  # noqa: E402
+from intrusion_watch.signatures import classify, normalize_path  # noqa: E402
 from pod_log import loki as loki_api  # noqa: E402
 
 ACCESS_LINE = re.compile(
-    r'^(?P<ip>[0-9a-fA-F.:]+) \S+ \S+ \[(?P<time>[^\]]+)\] "(?P<method>[A-Z]{3,10}) (?P<target>\S+) [^"]*" '
+    r'^(?P<client>.+?) \S+ \S+ \[(?P<time>\d{2}/\w{3}/\d{4}:[^\]]+)\] "(?P<method>[A-Z]{3,10}) (?P<target>\S+) [^"]*" '
     r'(?P<status>\d{3}) \S+ "[^"]*" "(?P<agent>[^"]*)" \d+ "(?P<router>[^"]*)"'
 )
 """One line of Traefik's access log, in the Common Log Format and Traefik's own fields after it."""
@@ -69,6 +76,9 @@ COVERAGE_LOOKBACK = timedelta(hours=24)
 
 Probes arrive by the thousand each day, so a Loki that ran before the period holds one.
 """
+
+REFUSED_OUTCOME = "edge"
+"""The outcome of a probe that the ingress refused: a key of :data:`intrusion_watch.app_log.OUTCOMES`."""
 
 UNROUTED = "-"
 """The router of a request that no router matched."""
@@ -117,6 +127,12 @@ class EdgeProbe:
     routed: bool
     """Whether it was for one of the environment's hosts; False for the load balancer's bare address."""
 
+    refused: bool = False
+    """Whether the ingress refused it itself, so that it never reached the platform."""
+
+    method: str = ""
+    """The HTTP method, e.g. ``GET``."""
+
 
 @dataclass
 class EdgeLog:
@@ -151,6 +167,33 @@ def network_of(ip: str) -> str:
     return str(network)
 
 
+def client_address(client: str) -> str:
+    """
+    Give the address that a line's first field vouches for: the last one.
+
+    :param client: The field: one address, or an ``X-Forwarded-For`` header's list of them.
+    :returns: e.g. ``203.0.113.7`` for ``198.51.100.9, 203.0.113.7``.
+    """
+    addresses = client.split(",")
+    last = addresses[-1]
+    return last.strip()
+
+
+def is_refusing_router(router: str, namespace: str) -> bool:
+    """
+    Tell whether a router is one of those that refuse the environment's commonest probes.
+
+    smarter-infrastructure names their routes ``probe-paths-<namespace>-web`` and ``-websecure``, and
+    Traefik adds their own namespace before that and a hash after it.
+
+    :param router: The router's name, e.g. ``traefik-probe-paths-smarter-ubc-prod-web-0a1b2c@kubernetescrd``.
+    :param namespace: The environment's namespace, e.g. ``smarter-ubc-prod``.
+    :returns: True for one of the environment's refusing routers.
+    """
+    route_name = f"probe-paths-{namespace}-web"
+    return route_name in router
+
+
 def is_environment_router(router: str, namespace: str) -> bool:
     """
     Tell whether a request was for the environment: one of its routers, or none at all.
@@ -160,6 +203,8 @@ def is_environment_router(router: str, namespace: str) -> bool:
     :returns: True for the environment's routers, and for a request that no router matched.
     """
     if router == UNROUTED:
+        return True
+    if is_refusing_router(router, namespace):
         return True
     return router.startswith(namespace + "-")
 
@@ -190,7 +235,8 @@ def parse_line(line: str, namespace: str) -> tuple[datetime, EdgeProbe | None] |
     agent = match.group("agent")
     if agent == "-":
         agent = ""
-    ip = match.group("ip")
+    client = match.group("client")
+    ip = client_address(client)
     probe = EdgeProbe(
         time=time,
         ip=ip,
@@ -200,8 +246,36 @@ def parse_line(line: str, namespace: str) -> tuple[datetime, EdgeProbe | None] |
         agent=agent,
         category=category.name,
         routed=router != UNROUTED,
+        refused=is_refusing_router(router, namespace),
+        method=match.group("method"),
     )
     return (time, probe)
+
+
+def refusals(log: EdgeLog) -> list[Probe]:
+    """
+    Give the probes that the ingress refused itself, in the form of the platform's own.
+
+    :param log: The ingress's probes of a period.
+    :returns: Those that never reached the platform, so that no pod logged them.
+    """
+    probes = []
+    for edge_probe in log.probes:
+        if not edge_probe.refused:
+            continue
+        raw_path = edge_probe.target.split("?", 1)[0]
+        probe = Probe(
+            time=loki_api.nanoseconds(edge_probe.time),
+            component="traefik",
+            method=edge_probe.method,
+            target=edge_probe.target,
+            path=normalize_path(raw_path),
+            status=edge_probe.status,
+            category=edge_probe.category,
+            outcome=REFUSED_OUTCOME,
+        )
+        probes.append(probe)
+    return probes
 
 
 def parse(text: str, namespace: str, start: datetime, end: datetime) -> EdgeLog:

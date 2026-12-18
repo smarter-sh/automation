@@ -61,6 +61,7 @@ BLOCK_MATCH_NANOSECONDS = 2_000_000_000
 """How long after the middleware's line its request's access line may come."""
 
 OUTCOMES = {
+    "edge": "refused by the ingress (403), before it reached the platform",
     "blocked": "blocked as a sensitive file (404)",
     "throttled": "throttled (429)",
     "forbidden": "forbidden (403)",

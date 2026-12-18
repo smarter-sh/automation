@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from unittest import mock
 
 from intrusion_watch import edge
+from intrusion_watch.app_log import OUTCOMES
 from pod_log import loki as loki_api
 
 START = datetime(2026, 12, 10, 6, 0, tzinfo=timezone.utc)
@@ -65,6 +66,42 @@ class ParseTest(unittest.TestCase):
     def test_a_dash_user_agent_is_empty(self):
         log = edge.parse(line("203.0.113.7", "07:00:00", "/.env"), "smarter-ubc-prod", START, END)
         self.assertEqual(log.probes[0].agent, "")
+
+
+class RefusedTest(unittest.TestCase):
+    """The probes that the ingress refuses itself are the environment's, and are given as probes."""
+
+    def test_refusals(self):
+        refusing = "traefik-probe-paths-smarter-ubc-prod-websecure-0a1b2c3d4e@kubernetescrd"
+        another = "traefik-probe-paths-smarter-ubc-alpha-web-0a1b2c3d4e@kubernetescrd"
+        text = "\n".join(
+            [
+                line("203.0.113.7", "07:16:29", "/.ENV?x=1", router=refusing).replace('" 404 ', '" 403 '),
+                line("203.0.113.8", "07:16:30", "/.env", router=another),
+                line("203.0.113.9", "07:16:31", "/.env"),
+            ]
+        )
+        log = edge.parse(text, "smarter-ubc-prod", START, END)
+        self.assertEqual([probe.ip for probe in log.probes], ["203.0.113.7", "203.0.113.9"])
+        refused = edge.refusals(log)
+        self.assertEqual(len(refused), 1)
+        probe = refused[0]
+        self.assertEqual(probe.outcome, "edge")
+        self.assertIn(probe.outcome, OUTCOMES)
+        self.assertEqual(probe.target, "/.ENV?x=1")
+        self.assertEqual(probe.path, "/.env")
+        self.assertEqual(probe.status, 403)
+        self.assertEqual(probe.method, "GET")
+        self.assertEqual(probe.time, nanoseconds(log.probes[0].time))
+
+    def test_a_namespace_that_begins_like_another(self):
+        router = "traefik-probe-paths-smarter-ubc-prod-web-0a1b2c3d4e@kubernetescrd"
+        self.assertFalse(edge.is_refusing_router(router, "smarter-ubc"))
+
+    def test_only_the_last_forwarded_address_is_believed(self):
+        for client in ("198.51.100.9, 203.0.113.7", "un[known, 203.0.113.7"):
+            log = edge.parse(line(client, "07:16:29", "/.env"), "smarter-ubc-prod", START, END)
+            self.assertEqual(log.probes[0].ip, "203.0.113.7")
 
 
 class ReadTest(unittest.TestCase):
