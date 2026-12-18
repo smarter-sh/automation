@@ -395,6 +395,8 @@ def command_probe(args: argparse.Namespace) -> int:
         print(f"first run: learned {learned} earlier burst(s) from the {BACKFILL_HOURS} hours before the period")
 
     edge_log = edge.read(args.context, args.namespace, start, end)
+    if edge_log.loki_error:
+        print(f"::notice::The ingress Loki could not be read, so kubectl logs was: {edge_log.loki_error}")
     if edge_log.error:
         print(f"::warning::The ingress's log could not be read: {edge_log.error}")
     window = {"start": start, "end": end, "hours": args.hours}

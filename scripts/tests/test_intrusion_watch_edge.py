@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from unittest import mock
 
 from intrusion_watch import edge
+from pod_log import loki as loki_api
 
 START = datetime(2026, 12, 10, 6, 0, tzinfo=timezone.utc)
 END = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
@@ -67,13 +68,20 @@ class ParseTest(unittest.TestCase):
 
 
 class ReadTest(unittest.TestCase):
-    """Kubectl's failures are reported, not raised."""
+    """Without the ingress Loki, the log is read with kubectl; kubectl's failures are reported, not raised."""
+
+    def setUp(self):
+        no_loki = edge.EdgeLog(error="the ingress Loki: kubectl port-forward stopped")
+        patcher = mock.patch.object(edge, "read_from_ingress_loki", return_value=no_loki)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def test_reads_the_log(self):
         completed = subprocess.CompletedProcess([], 0, stdout=line("203.0.113.7", "07:16:29", "/.env"), stderr="")
         with mock.patch.object(edge.subprocess, "run", return_value=completed) as run:
             log = edge.read("context", "smarter-ubc-prod", START, END)
         self.assertEqual(len(log.probes), 1)
+        self.assertIn("port-forward stopped", log.loki_error)
         command = run.call_args.args[0]
         self.assertIn("2026-12-10T06:00:00Z", command)
         self.assertIn("--tail=-1", command)
@@ -84,6 +92,92 @@ class ReadTest(unittest.TestCase):
             log = edge.read("context", "smarter-ubc-prod", START, END)
         self.assertIn("status 1", log.error)
         self.assertEqual(log.probes, [])
+
+
+class FakeLoki:
+    """The ingress Loki's api, with the lines it holds: (Unix nanoseconds, text)."""
+
+    def __init__(self, lines: list[tuple[int, str]], fail: bool = False):
+        self.lines = lines
+        self.fail = fail
+
+    def streams(self, namespace, start, end):
+        if self.fail:
+            raise loki_api.LokiError("Loki answered HTTP 500 to /loki/api/v1/series")
+        return [loki_api.Stream(component="unknown", pod="traefik-0")]
+
+    def read(self, stream, namespace, start, end):
+        for line_time, text in self.lines:
+            if start <= line_time < end:
+                stream.lines.append((line_time, text))
+
+    def get(self, path, params):
+        start = int(params["start"])
+        end = int(params["end"])
+        values = []
+        for line_time, text in self.lines:
+            if start <= line_time < end:
+                values.append([str(line_time), text])
+        return {"status": "success", "data": {"result": [{"stream": {}, "values": values[:1]}]}}
+
+
+def nanoseconds(when: datetime) -> int:
+    """A time as Loki gives it."""
+    return loki_api.nanoseconds(when)
+
+
+class LokiReadTest(unittest.TestCase):
+    """The ingress Loki is read first; kubectl is never run when it answers."""
+
+    def read(self, fake: FakeLoki) -> edge.EdgeLog:
+        """Read the period through a faked port-forward to a fake Loki."""
+        process = mock.Mock(spec=subprocess.Popen)
+        with (
+            mock.patch.object(edge.loki_api, "free_port", return_value=41234),
+            mock.patch.object(edge.loki_api, "open_port_forward", return_value=process) as forward,
+            mock.patch.object(edge.loki_api, "wait_until_ready"),
+            mock.patch.object(edge.loki_api, "close_port_forward") as close,
+            mock.patch.object(edge.loki_api, "Loki", return_value=fake),
+            mock.patch.object(edge, "read_with_kubectl") as kubectl,
+        ):
+            kubectl.return_value = edge.EdgeLog(error="kubectl logs exited with status 1")
+            log = edge.read("context", "smarter-ubc-prod", START, END)
+        self.forward_args = forward.call_args
+        self.kubectl = kubectl
+        close.assert_called_once_with(process)
+        return log
+
+    def test_reads_the_probes_from_loki(self):
+        probe_time = datetime(2026, 12, 10, 7, 16, 29, tzinfo=timezone.utc)
+        before = datetime(2026, 12, 9, 22, 0, tzinfo=timezone.utc)
+        fake = FakeLoki(
+            [
+                (nanoseconds(before), line("198.51.100.9", "00:00:00", "/.git/HEAD").replace("10/Dec", "09/Dec")),
+                (nanoseconds(probe_time), line("203.0.113.7", "07:16:29", "/.env")),
+            ]
+        )
+        log = self.read(fake)
+        self.assertEqual(log.error, "")
+        self.assertEqual(log.loki_error, "")
+        self.assertEqual(len(log.probes), 1)
+        self.assertEqual(log.probes[0].ip, "203.0.113.7")
+        # a line before the period: Loki ran then, so it covers the whole period.
+        self.assertEqual(log.first_line, START)
+        self.kubectl.assert_not_called()
+        self.assertEqual(self.forward_args.args[1], "traefik")
+        self.assertEqual(self.forward_args.kwargs["service"], "service/ingress-loki")
+
+    def test_a_loki_without_earlier_lines_covers_from_its_first(self):
+        probe_time = datetime(2026, 12, 10, 9, 0, 0, tzinfo=timezone.utc)
+        fake = FakeLoki([(nanoseconds(probe_time), line("203.0.113.7", "09:00:00", "/.env"))])
+        log = self.read(fake)
+        self.assertEqual(log.first_line, probe_time)
+
+    def test_a_loki_failure_falls_back_to_kubectl(self):
+        log = self.read(FakeLoki([], fail=True))
+        self.kubectl.assert_called_once()
+        self.assertIn("HTTP 500", log.loki_error)
+        self.assertIn("status 1", log.error)
 
     def test_network_of_ipv6_and_garbage(self):
         self.assertEqual(edge.network_of("2001:db8::1"), "2001:db8::/32")

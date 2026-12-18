@@ -14,8 +14,11 @@ proxy protocol), the user agent, and the router, which names the namespace and t
 or an unknown host. Traefik writes ``"-"`` for the user agent too unless it is configured to keep
 that header.
 
-Traefik's log is read with ``kubectl logs``, which returns only the container's current log file: it
-may begin after the period starts. :class:`EdgeLog` says what part of the period it covers.
+Traefik's probe lines are read from the ingress Loki (smarter-infrastructure,
+``aws/terraform/kubernetes_ingress/ingress_log.tf``), which keeps them for 14 days, through a ``kubectl
+port-forward`` (smarter-sh/smarter#1279). When that Loki can't be read, e.g. on a cluster that doesn't
+have it yet, the log is read with ``kubectl logs``, which returns only the container's current log
+file: it may begin after the period starts. :class:`EdgeLog` says what part of the period it covers.
 
 The addresses are personal data and never leave the runner but in the Slack message: the run's
 summary and the saved state hold counts and networks only.
@@ -25,6 +28,7 @@ It uses only Python's standard library:
 - ``ipaddress`` reads an address, and gives its network, e.g. the /16 that holds it.
 - ``subprocess`` runs ``kubectl``, with an argument list, no shell.
 - ``datetime`` reads the log's times.
+- :mod:`pod_log.loki` reads the ingress Loki, as it reads an environment's.
 """
 
 import ipaddress
@@ -33,13 +37,14 @@ import re
 import subprocess  # nosec B404: runs kubectl, with a fixed argument list
 import sys
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 SCRIPTS_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, SCRIPTS_DIR)
 
 from intrusion_watch.signatures import classify  # noqa: E402
+from pod_log import loki as loki_api  # noqa: E402
 
 ACCESS_LINE = re.compile(
     r'^(?P<ip>[0-9a-fA-F.:]+) \S+ \S+ \[(?P<time>[^\]]+)\] "(?P<method>[A-Z]{3,10}) (?P<target>\S+) [^"]*" '
@@ -55,6 +60,15 @@ TRAEFIK_NAMESPACE = "traefik"
 
 TRAEFIK_SELECTOR = "app.kubernetes.io/name=traefik"
 """The ingress's pods."""
+
+INGRESS_LOKI_SERVICE = "service/ingress-loki"
+"""The Service of the ingress Loki, in :data:`TRAEFIK_NAMESPACE`, which keeps Traefik's probe lines."""
+
+COVERAGE_LOOKBACK = timedelta(hours=24)
+"""How far before a period the ingress Loki must hold a line, to cover the period from its start.
+
+Probes arrive by the thousand each day, so a Loki that ran before the period holds one.
+"""
 
 UNROUTED = "-"
 """The router of a request that no router matched."""
@@ -116,6 +130,9 @@ class EdgeLog:
 
     error: str = ""
     """Why the log could not be read, or an empty string."""
+
+    loki_error: str = ""
+    """Why the ingress Loki could not be read, so that ``kubectl logs`` was, or an empty string."""
 
 
 def network_of(ip: str) -> str:
@@ -213,6 +230,104 @@ def parse(text: str, namespace: str, start: datetime, end: datetime) -> EdgeLog:
 
 
 def read(context: str, namespace: str, start: datetime, end: datetime) -> EdgeLog:
+    """
+    Read the ingress's probes of a period: from the ingress Loki, or else with ``kubectl logs``.
+
+    :param context: The kubeconfig context of the cluster.
+    :param namespace: The environment's namespace.
+    :param start: The period's start, in UTC.
+    :param end: The period's end, in UTC.
+    :returns: The probes; with ``error`` set, and no probes, if neither could be read. ``loki_error``
+        says why Loki was not used.
+    """
+    log = read_from_ingress_loki(context, namespace, start, end)
+    if not log.error:
+        return log
+    fallback = read_with_kubectl(context, namespace, start, end)
+    fallback.loki_error = log.error
+    return fallback
+
+
+def read_from_ingress_loki(context: str, namespace: str, start: datetime, end: datetime) -> EdgeLog:
+    """
+    Read the ingress's probes of a period from the ingress Loki, through a ``kubectl port-forward``.
+
+    The Loki keeps only probe lines, so the time of its first line in the period says nothing about
+    coverage. The log covers the period from its start when Loki holds a line from the
+    :data:`COVERAGE_LOOKBACK` before it.
+
+    Side effects: a ``kubectl port-forward`` for the duration, and HTTP GETs to Loki through it.
+
+    :param context: The kubeconfig context of the cluster.
+    :param namespace: The environment's namespace.
+    :param start: The period's start, in UTC.
+    :param end: The period's end, in UTC.
+    :returns: The probes; with ``error`` set, and no probes, if Loki could not be read.
+    """
+    port = loki_api.free_port()
+    process = loki_api.open_port_forward(context, TRAEFIK_NAMESPACE, port, service=INGRESS_LOKI_SERVICE)
+    try:
+        loki = loki_api.Loki(f"http://127.0.0.1:{port}")
+        loki_api.wait_until_ready(loki, process)
+        text = probe_text(loki, start, end)
+        covers_start = has_line_before(loki, start)
+    except loki_api.LokiError as e:
+        return EdgeLog(error=f"the ingress Loki: {e}")
+    finally:
+        loki_api.close_port_forward(process)
+    log = parse(text, namespace, start, end)
+    if covers_start:
+        log.first_line = start
+    return log
+
+
+def probe_text(loki: "loki_api.Loki", start: datetime, end: datetime) -> str:
+    """
+    Read every line of the period from the ingress Loki, oldest first.
+
+    :param loki: The ingress Loki, through the port-forward.
+    :param start: The period's start, in UTC.
+    :param end: The period's end, in UTC.
+    :returns: The lines, one per line, as Traefik wrote them.
+    :raises loki_api.LokiError: If a page cannot be read.
+    """
+    start_ns = loki_api.nanoseconds(start)
+    end_ns = loki_api.nanoseconds(end)
+    streams = loki.streams(TRAEFIK_NAMESPACE, start_ns, end_ns)
+    lines: list[tuple[int, str]] = []
+    for stream in streams:
+        loki.read(stream, TRAEFIK_NAMESPACE, start_ns, end_ns)
+        lines.extend(stream.lines)
+    lines.sort(key=loki_api.line_order)
+    texts = [text for _, text in lines]
+    return "\n".join(texts)
+
+
+def has_line_before(loki: "loki_api.Loki", start: datetime) -> bool:
+    """
+    Tell whether the ingress Loki holds a line from the :data:`COVERAGE_LOOKBACK` before a period.
+
+    :param loki: The ingress Loki, through the port-forward.
+    :param start: The period's start, in UTC.
+    :returns: True if it holds one, so that it ran before the period started.
+    :raises loki_api.LokiError: If Loki cannot answer.
+    """
+    selector = "{namespace=" + loki_api.logql_string(TRAEFIK_NAMESPACE) + "}"
+    lookback_start = start - COVERAGE_LOOKBACK
+    params = {
+        "query": selector,
+        "start": str(loki_api.nanoseconds(lookback_start)),
+        "end": str(loki_api.nanoseconds(start)),
+        "limit": "1",
+        "direction": "forward",
+    }
+    answer = loki.get("/loki/api/v1/query_range", params)
+    page = loki_api.page_lines(answer)
+    has_line = len(page) > 0
+    return has_line
+
+
+def read_with_kubectl(context: str, namespace: str, start: datetime, end: datetime) -> EdgeLog:
     """
     Read the ingress's access log of a period, with ``kubectl logs``.
 

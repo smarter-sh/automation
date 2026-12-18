@@ -439,13 +439,15 @@ def free_port() -> int:
     return port
 
 
-def open_port_forward(context: str, namespace: str, port: int) -> subprocess.Popen:
+def open_port_forward(context: str, namespace: str, port: int, service: str = LOKI_SERVICE) -> subprocess.Popen:
     """
     Start ``kubectl port-forward`` from a local port to the namespace's Loki, in the background.
 
     :param context: The kubeconfig context of the cluster.
-    :param namespace: The environment's namespace.
+    :param namespace: The namespace of the Loki, e.g. an environment's.
     :param port: The local port.
+    :param service: The Loki's Service: the environment's (:data:`LOKI_SERVICE`) unless given, e.g. the
+        ingress's (``service/ingress-loki``, in ``traefik``).
     :returns: The running ``kubectl``, which :func:`close_port_forward` stops.
     """
     command = [
@@ -455,7 +457,7 @@ def open_port_forward(context: str, namespace: str, port: int) -> subprocess.Pop
         "--namespace",
         namespace,
         "port-forward",
-        LOKI_SERVICE,
+        service,
         f"{port}:{LOKI_PORT}",
         "--address",
         "127.0.0.1",
