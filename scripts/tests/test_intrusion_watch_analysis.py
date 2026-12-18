@@ -133,6 +133,22 @@ class GapsTest(unittest.TestCase):
         gaps = gap_signatures(probes, bursts)
         self.assertIn("unthrottled:rejected-host", gaps)
 
+    def test_probes_refused_at_the_edge_need_no_throttle(self):
+        probes = []
+        for second in range(12):
+            probes.append(probe(second, f"/.env.{second}", "edge"))
+        probes.append(probe(13, "/backup.zip", "blocked", "backup"))
+        bursts, _strays = split_bursts(probes)
+        self.assertEqual(gap_signatures(probes, bursts), {})
+
+    def test_an_unthrottled_burst_is_named_after_the_platforms_answers(self):
+        probes = []
+        for second in range(30):
+            outcome = "blocked" if second < 10 else "edge"
+            probes.append(probe(second, f"/.env.{second}", outcome))
+        bursts, _strays = split_bursts(probes)
+        self.assertEqual(list(gap_signatures(probes, bursts)), ["unthrottled:blocked"])
+
     def test_a_throttled_burst_is_fine(self):
         probes = []
         for second in range(12):

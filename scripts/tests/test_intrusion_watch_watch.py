@@ -127,6 +127,23 @@ class StepsTest(unittest.TestCase):
         self.assertNotIn("203.0.113.7", state_text)
         self.assertIn("203.0.0.0/16", state_text)
 
+    def test_a_burst_that_only_the_edge_saw_is_reported(self):
+        edge_probes = []
+        for second in range(3):
+            time = datetime(2026, 12, 10, 9, 0, second, tzinfo=timezone.utc)
+            edge_probe = EdgeProbe(
+                time, "203.0.113.9", "203.0.0.0/16", f"/.env.{second}", 403, "", "secrets", True, refused=True
+            )
+            edge_probes.append(edge_probe)
+        edge_log = EdgeLog(probes=edge_probes, first_line=datetime(2026, 12, 10, 6, 0, tzinfo=timezone.utc))
+        with mock.patch(f"{__name__}.EDGE_LOG", edge_log):
+            _code, out = self.probe()
+        self.assertIn("found 7 probe(s) in 2 burst(s)", out)
+        results = json.loads(self.results.read_text(encoding="utf-8"))
+        burst = results["bursts"][1]
+        self.assertEqual(burst["outcomes"], {"edge": 3})
+        self.assertEqual(burst["sources"]["ips"], {"203.0.113.9": 3})
+
     def test_second_run_knows_the_campaign_and_the_review(self):
         self.probe()
         self.run_step(["reviewed", "--state", str(self.state), "--results", str(self.results)])

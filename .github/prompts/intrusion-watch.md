@@ -38,6 +38,7 @@ this file and the message that started you.
 
 | Outcome         | Meaning                                                                                                |
 | --------------- | ------------------------------------------------------------------------------------------------------ |
+| `edge`          | the ingress, Traefik, refused it (403) before it reached the platform: never a shortcoming             |
 | `blocked`       | `SmarterBlockSensitiveFilesMiddleware` recognized the path: a 404, and one strike toward its throttle  |
 | `throttled`     | that middleware's throttle (429) after 5 strikes from one address in 10 minutes                        |
 | `forbidden`     | `SmarterBlockExcessive404Middleware`'s block (403) after 25 anonymous 404s from one address            |
@@ -49,7 +50,7 @@ this file and the message that started you.
 
 Shortcoming signatures are `<outcome>:<category>` (e.g. `unrecognized:vpn-login`: VPN login pages
 that the sensitive files list misses) or `unthrottled:<outcome>` (a burst of 10 or more probes that
-never got a 429 or 403, named after how most of it was answered, e.g. `unthrottled:rejected-host`).
+reached the platform and never got a 429 or 403, named after how most of it was answered, e.g. `unthrottled:rejected-host`).
 
 ## Procedure
 

@@ -5,11 +5,12 @@ A scanner sends its whole list of paths in a tight series: a :class:`Burst` is a
 no more than :data:`BURST_GAP_SECONDS` between two of them, across every pod. A burst of fewer than
 :data:`MIN_BURST` probes is a stray: one-off requests, counted but not described.
 
-The platform's logs (:mod:`intrusion_watch.app_log`) give every burst's paths, times and outcomes,
-for the whole period. The ingress's log (:mod:`intrusion_watch.edge`) adds, where it reaches back
-far enough, the addresses, their networks and the user agents. From those, :func:`source_hint`,
-:func:`tool_hints` and :func:`purpose_hints` say what kind of scanner it was. They are hints, from
-public, well-known patterns, never a certain attribution.
+The platform's logs (:mod:`intrusion_watch.app_log`) give the paths, times and outcomes of the probes
+that reached it, and the ingress's log (:mod:`intrusion_watch.edge`) those of the probes that it
+refused itself. The ingress's log also adds, where it reaches back far enough, the addresses, their
+networks and the user agents. From those, :func:`source_hint`, :func:`tool_hints` and
+:func:`purpose_hints` say what kind of scanner it was. They are hints, from public, well-known
+patterns, never a certain attribution.
 
 It uses only Python's standard library: ``collections.Counter`` counts, ``dataclasses`` writes the
 classes, and ``datetime`` handles the times.
@@ -26,7 +27,7 @@ if SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, SCRIPTS_DIR)
 
 from intrusion_watch.app_log import GAP_OUTCOMES, Probe  # noqa: E402
-from intrusion_watch.edge import EdgeLog  # noqa: E402
+from intrusion_watch.edge import REFUSED_OUTCOME, EdgeLog  # noqa: E402
 
 BURST_GAP_SECONDS = 120
 """The longest pause between two probes of one burst."""
@@ -333,16 +334,29 @@ def gap_probes(probes: list[Probe]) -> list[Probe]:
     return gaps
 
 
+def platform_outcomes(burst: Burst) -> collections.Counter:
+    """
+    Count the outcomes of a burst's probes that reached the platform.
+
+    :param burst: A burst.
+    :returns: Its outcomes, without the probes that the ingress refused: the platform can't slow those down.
+    """
+    outcomes = burst.outcomes
+    del outcomes[REFUSED_OUTCOME]
+    return outcomes
+
+
 def is_unthrottled(burst: Burst) -> bool:
     """
     Tell whether a long burst ran to its end without the platform ever slowing it down.
 
     :param burst: A burst.
-    :returns: True if it has at least :data:`UNTHROTTLED_MIN` probes, and none got a 429 or a 403.
+    :returns: True if at least :data:`UNTHROTTLED_MIN` of its probes reached the platform, and none of
+        them got a 429 or a 403.
     """
-    if len(burst.probes) < UNTHROTTLED_MIN:
+    outcomes = platform_outcomes(burst)
+    if sum(outcomes.values()) < UNTHROTTLED_MIN:
         return False
-    outcomes = burst.outcomes
     slowed_down = outcomes["throttled"] + outcomes["forbidden"]
     return slowed_down == 0
 
@@ -379,7 +393,8 @@ def gap_signatures(probes: list[Probe], bursts: list[Burst]) -> dict[str, list[s
     for burst in bursts:
         if not is_unthrottled(burst):
             continue
-        most_common_outcome = burst.outcomes.most_common(1)[0][0]
+        outcomes = platform_outcomes(burst)
+        most_common_outcome = outcomes.most_common(1)[0][0]
         signature = f"unthrottled:{most_common_outcome}"
         for target in burst.sample_targets():
             add_target(signatures, signature, target)
