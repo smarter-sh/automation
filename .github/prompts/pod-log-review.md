@@ -207,7 +207,9 @@ those in the issue instead.
   `draft: true`.
 - Commit message: a conventional commit (`fix(<scope>): ...`, see `smarter-git-commits`), with a
   body that explains the cause and the change, and the trailer `Fixes #<issue>`. No
-  `Co-authored-by` trailer.
+  `Co-authored-by` trailer. The first line, type and scope included, is **64 characters or
+  fewer**: count them. A squash merge appends ` (#<pull request>)`, 8 more, and commitlint
+  rejects a header longer than 72. Name the area there, and list the details in the body.
 - `author`: `{"name": "Claude", "email": "noreply@anthropic.com"}`.
 
 ### 7. Stay within the limits

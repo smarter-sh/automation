@@ -119,7 +119,10 @@ existing throttle. Not for a redesign, a dependency, or infrastructure.
 - You cannot run the tests: say so in the pull request, and list what a reviewer must run.
 - Branch `claude/intrusion-watch/<issue number>-<short-slug>`, base as given, `draft: true`.
 - Commit message: a conventional commit (`fix(security): ...`), a body that explains the cause and the
-  change, and the trailer `Fixes #<issue>`. No `Co-authored-by` trailer.
+  change, and the trailer `Fixes #<issue>`. No `Co-authored-by` trailer. The first line, type and scope
+  included, is **64 characters or fewer**: count them. A squash merge appends ` (#<pull request>)`,
+  8 more, and commitlint rejects a header longer than 72. Name the area there, and list the details in
+  the body.
 - `author`: `{"name": "Claude", "email": "noreply@anthropic.com"}`.
 
 ### 6. Stay within the limits
