@@ -31,6 +31,13 @@ class TestPodLogRedact(unittest.TestCase):
         self.assertIn("127.0.0.1", text)
         self.assertEqual(counts, {"email": 1, "secret": 1, "ip-address": 1})
 
+    def test_redact_keeps_java_class_in_a_probe(self):
+        # a scanner's url-encoded Java payload is not an email address (smarter-sh/smarter#1319).
+        counts: collections.Counter = collections.Counter()
+        path = "/$%7B@java.lang.Runtime@getRuntime().exec(%22id%22)%7D/"
+        self.assertEqual(redact(f"{path} someone@java.example.com", counts), f"{path} <redacted:email>")
+        self.assertEqual(counts, {"email": 1})
+
     def test_redact_alloy_markers(self):
         # a log read from Loki was redacted by Alloy: its markers become findings, except <ip>.
         counts: collections.Counter = collections.Counter()

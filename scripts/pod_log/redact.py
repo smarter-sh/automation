@@ -145,7 +145,16 @@ PATTERNS: list[tuple[str, re.Pattern]] = [
     ),
     #
     # An email address: someone@example.com
-    ("email", re.compile(r"(?<![\w.+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}(?![\w-])")),
+    # but not the Java class in a scanner's payload, $%7B@java.lang.Runtime@getRuntime(): neither
+    # java.lang nor java.util is an internet domain. Alloy's email rule, in smarter-sh/smarter's
+    # helm/charts/smarter/values.yaml, skips it the same way (smarter-sh/smarter#1319).
+    (
+        "email",
+        re.compile(
+            r"(?<![\w.+-])[A-Za-z0-9._%+-]+@(?!java\.(?:lang|util)\.)"
+            r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}(?![\w-])"
+        ),
+    ),
     #
     # An AWS load balancer's or CloudFront's hostname, which identifies the infrastructure:
     #   a1b2c3-123.elb.us-east-2.amazonaws.com, d111111abcdef8.cloudfront.net
