@@ -4,4 +4,4 @@
 pre-commit==4.7.0
 # ShellCheck, which actionlint runs on every workflow's run: blocks, as GitHub's runners have it. Without it
 # on your PATH (an active venv), actionlint skips those checks, and CI finds what make lint didn't.
-shellcheck-py==0.11.0.1
+shellcheck-py==0.12.0.1
