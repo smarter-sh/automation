@@ -33,7 +33,7 @@ repos:
       - id: codespell
   # the scripts, formatted and checked as smarter's are.
   - repo: https://github.com/DanielNoord/pydocstringformatter
-    rev: v1.0.0
+    rev: v1.0.1
     hooks:
       - id: pydocstringformatter
   - repo: https://github.com/asottile/pyupgrade
